@@ -1,7 +1,15 @@
-import { useEffect } from 'preact/hooks';
+import { useEffect, useMemo } from 'preact/hooks';
+import { restrictIndex } from '../content/restrict';
 import type { ValidationResult } from '../content/validate';
 import { applyUpdate, dismissOfflineStatus, useOfflineStatus } from '../pwa/register';
-import { progressKey, progressPercentage, signOut, withSummary } from '../store/profiles';
+import {
+  allowedSubjects,
+  isOwner,
+  progressKey,
+  progressPercentage,
+  signOut,
+  withSummary,
+} from '../store/profiles';
 import { useProfiles } from '../store/ProfilesContext';
 import { ProgressProvider, useProgress } from '../store/ProgressContext';
 import { dueReviews, lessonStatus } from '../store/selectors';
@@ -10,6 +18,7 @@ import { InterviewHomePage } from './pages/InterviewHomePage';
 import { InterviewPage } from './pages/InterviewPage';
 import { InterviewRoundPage } from './pages/InterviewRoundPage';
 import { LearnPage } from './pages/LearnPage';
+import { ManagePage } from './pages/ManagePage';
 import { LessonPage } from './pages/LessonPage';
 import { PlacementPage } from './pages/PlacementPage';
 import { PracticePage } from './pages/PracticePage';
@@ -28,11 +37,18 @@ export function App({ content }: { content: ValidationResult }) {
 function SignedIn({ content }: { content: Extract<ValidationResult, { ok: true }> }) {
   const { state, store } = useProfiles();
   const id = state.activeUserId;
+  const allowed = id ? allowedSubjects(state, id) : null;
+  const allowedKey = allowed ? [...allowed].sort().join(',') : '*';
+  // A restricted profile gets an index with the other courses removed, so nothing else can be reached.
+  const visible = useMemo(
+    () => (allowed ? restrictIndex(content.index, allowed) : content.index),
+    [content, allowedKey],
+  );
   if (!id) return <ProfilesPage />;
   // Keyed by profile so switching loads the other profile's progress from scratch.
   return (
     <ProgressProvider key={id} store={store} storageKey={progressKey(id)}>
-      <Shell content={content} profileId={id} />
+      <Shell content={{ ...content, index: visible }} fullIndex={content.index} profileId={id} />
     </ProgressProvider>
   );
 }
@@ -55,9 +71,11 @@ function ContentError({ errors }: { errors: string[] }) {
 
 function Shell({
   content,
+  fullIndex,
   profileId,
 }: {
   content: Extract<ValidationResult, { ok: true }>;
+  fullIndex: Extract<ValidationResult, { ok: true }>['index'];
   profileId: string;
 }) {
   const index = content.index;
@@ -139,6 +157,7 @@ function Shell({
           {navLink('interviews', href.interviews(), 'Interview')}
           {navLink('progress', href.progress(), 'Progress')}
           {navLink('search', href.search(), 'Search')}
+          {isOwner(profileId) && navLink('manage', href.manage(), 'Manage')}
         </nav>
         <div class="profile-chip">
           <span class="profile-avatar small" aria-hidden="true">
@@ -182,7 +201,7 @@ function Shell({
             </a>
           </p>
         )}
-        <Page route={route} index={index} />
+        <Page route={route} index={index} fullIndex={fullIndex} profileId={profileId} />
       </main>
       <footer class="site-footer">
         <p>
@@ -194,7 +213,49 @@ function Shell({
   );
 }
 
-function Page({ route, index }: { route: Route; index: Extract<ValidationResult, { ok: true }>['index'] }) {
+type Index = Extract<ValidationResult, { ok: true }>['index'];
+
+function NotAllowed() {
+  return (
+    <section class="page narrow">
+      <h1 tabIndex={-1}>Not available for this profile</h1>
+      <p>
+        This course has not been opened for your profile. Ask Loki if you need it.{' '}
+        <a href={href.home()}>Go to the home page</a>.
+      </p>
+    </section>
+  );
+}
+
+function Page({
+  route,
+  index,
+  fullIndex,
+  profileId,
+}: {
+  route: Route;
+  index: Index;
+  fullIndex: Index;
+  profileId: string;
+}) {
+  // Anything the full content has but this profile's index does not is a blocked course.
+  const hiddenLesson = (id: string | undefined) => !!id && fullIndex.refs.has(id) && !index.refs.has(id);
+  if (route.name === 'manage') return isOwner(profileId) ? <ManagePage index={fullIndex} /> : <NotAllowed />;
+  if (route.name === 'lesson' && hiddenLesson(route.id)) return <NotAllowed />;
+  if (route.name === 'practice' && hiddenLesson(route.lesson)) return <NotAllowed />;
+  if (route.name === 'placement') {
+    const hidden =
+      route.kind === 'lesson'
+        ? hiddenLesson(route.id)
+        : fullIndex.curriculum.paths.some((p) => p.id === route.id) &&
+          !index.curriculum.paths.some((p) => p.id === route.id);
+    if (hidden) return <NotAllowed />;
+  }
+  if (route.name === 'learn') {
+    if (route.subject && fullIndex.subjects.has(route.subject) && !index.subjects.has(route.subject)) {
+      return <NotAllowed />;
+    }
+  }
   switch (route.name) {
     case 'home':
       return <HomePage index={index} />;

@@ -10,7 +10,7 @@ export const STORAGE_KEY = 'learnerapp.progress.v1';
 export const CORRUPT_PREFIX = 'learnerapp.progress.corrupt.';
 
 /** The subset of the Web Storage API we use; tests pass an in-memory implementation. */
-export type KeyValueStore = Pick<Storage, 'getItem' | 'setItem'>;
+export type KeyValueStore = Pick<Storage, 'getItem' | 'setItem'> & Partial<Pick<Storage, 'removeItem'>>;
 
 export interface LoadResult {
   state: ProgressState;

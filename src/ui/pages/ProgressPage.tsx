@@ -92,16 +92,18 @@ export function ProgressPage({ index }: { index: ContentIndex }) {
           </p>
         ) : (
           <ul>
-            {placements.map(([id, result]) => (
-              <li key={id}>
-                <a href={href.lesson(id)}>{index.refs.get(id)!.title}</a>{' '}
-                <StatusBadge status={result.result === 'tested-out' ? 'tested-out' : 'not-started'} />{' '}
-                <span class="muted small">
-                  {result.correct} of {result.total} correct on {formatDate(result.at)}
-                  {result.result === 'study' ? ' - study recommended' : ''}
-                </span>
-              </li>
-            ))}
+            {placements
+              .filter(([id]) => index.refs.has(id))
+              .map(([id, result]) => (
+                <li key={id}>
+                  <a href={href.lesson(id)}>{index.refs.get(id)!.title}</a>{' '}
+                  <StatusBadge status={result.result === 'tested-out' ? 'tested-out' : 'not-started'} />{' '}
+                  <span class="muted small">
+                    {result.correct} of {result.total} correct on {formatDate(result.at)}
+                    {result.result === 'study' ? ' - study recommended' : ''}
+                  </span>
+                </li>
+              ))}
           </ul>
         )}
       </section>
@@ -150,12 +152,14 @@ export function ProgressPage({ index }: { index: ContentIndex }) {
           <p class="muted">No bookmarks. Use ☆ Bookmark on a lesson to keep it handy.</p>
         ) : (
           <ul>
-            {bookmarks.map(([id]) => (
-              <li key={id}>
-                <a href={href.lesson(id)}>{index.refs.get(id)!.title}</a>{' '}
-                <StatusBadge status={lessonStatus(index, state, id)} />
-              </li>
-            ))}
+            {bookmarks
+              .filter(([id]) => index.refs.has(id))
+              .map(([id]) => (
+                <li key={id}>
+                  <a href={href.lesson(id)}>{index.refs.get(id)!.title}</a>{' '}
+                  <StatusBadge status={lessonStatus(index, state, id)} />
+                </li>
+              ))}
           </ul>
         )}
       </section>

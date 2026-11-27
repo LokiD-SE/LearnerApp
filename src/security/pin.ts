@@ -108,3 +108,9 @@ export const resetRequestLink = (firstName: string) =>
   `mailto:${RECOVERY_EMAIL}?subject=${encodeURIComponent(`LearnerApp PIN reset - ${firstName}`)}&body=${encodeURIComponent(
     `Please reset the LearnerApp PIN for the profile "${firstName}".`,
   )}`;
+
+export const DEFAULT_PIN_VALUE = '2030';
+
+/** Owner reset: the profile's PIN goes back to the default and its lockout is cleared. */
+export const resetPinToDefault = (store: KeyValueStore | undefined, id: string) =>
+  setPin(store, id, DEFAULT_PIN_VALUE);

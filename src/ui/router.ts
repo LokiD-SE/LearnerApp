@@ -11,6 +11,7 @@ export type Route =
   | { name: 'practice'; lesson?: string }
   | { name: 'review' }
   | { name: 'progress' }
+  | { name: 'manage' }
   | { name: 'search'; query: string }
   | { name: 'placement'; kind: 'path' | 'lesson'; id: string }
   | { name: 'interviews'; course?: string }
@@ -48,6 +49,7 @@ export function parseHash(hash: string): Route {
   }
   if (head === 'review' && parts.length === 1) return { name: 'review' };
   if (head === 'progress' && parts.length === 1) return { name: 'progress' };
+  if (head === 'manage' && parts.length === 1) return { name: 'manage' };
   if (head === 'search' && parts.length === 1) return { name: 'search', query: query.get('q') ?? '' };
   if (head === 'placement' && parts.length === 3 && (id === 'path' || id === 'lesson')) {
     return { name: 'placement', kind: id, id: parts[2]! };
@@ -83,6 +85,7 @@ export const href = {
   practice: (lesson?: string) => (lesson ? `#/practice?lesson=${encodeURIComponent(lesson)}` : '#/practice'),
   review: () => '#/review',
   progress: () => '#/progress',
+  manage: () => '#/manage',
   search: (query = '') => (query ? `#/search?q=${encodeURIComponent(query)}` : '#/search'),
   placement: (kind: 'path' | 'lesson', id: string) => `#/placement/${kind}/${encodeURIComponent(id)}`,
   interviews: (course?: string) =>

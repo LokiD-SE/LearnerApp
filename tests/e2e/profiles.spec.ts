@@ -19,53 +19,114 @@ const pick = async (page: Page, name: string, pin: string) => {
 };
 const switchProfile = (page: Page) => page.getByRole('button', { name: 'Switch profile' }).click();
 
-test('a fresh browser shows the five profiles; a new profile follows the name rules', async ({ page }) => {
+test('a fresh browser shows the six profiles; only Loki adds one, with the name rules', async ({ page }) => {
   await page.goto('./#/');
   await expect(page.getByRole('heading', { level: 1, name: 'Who is learning?' })).toBeVisible();
-  for (const name of ['Loki', 'Gayu', 'Kishore', 'Saurabh', 'Raji']) {
+  for (const name of ['Loki', 'Gayu', 'Kishore', 'Saurabh', 'Raji', 'Karan']) {
     await expect(profileList(page).getByRole('button', { name: new RegExp(name) })).toBeVisible();
   }
+  // Nobody can add a profile from the sign-in screen.
+  await expect(page.getByLabel('First name')).toHaveCount(0);
 
+  await pick(page, 'Loki', '4568');
+  await page.getByRole('link', { name: 'Manage' }).click();
   const input = page.getByLabel('First name');
   await input.fill('Mary Ann');
   await expect(page.getByRole('alert')).toHaveText('Please enter a single-word first name with no spaces');
-  await input.fill('R2D2');
-  await expect(page.getByRole('alert')).toHaveText('Please enter a single-word first name with no spaces');
   await input.fill('loki');
   await expect(page.getByRole('alert')).toHaveText('There is already a profile called Loki');
-
   await input.fill('  priya  ');
   await expect(page.getByRole('alert')).toHaveCount(0);
-  await page.getByRole('button', { name: 'Add and start' }).click();
-  await expect(page.getByRole('heading', { name: 'Welcome, Priya' })).toBeVisible();
+  await page.getByRole('button', { name: 'Add profile' }).click();
+  await expect(page.getByRole('region', { name: 'Priya' })).toBeVisible();
 
-  // The session survives a reload, and switching shows the new profile alongside the others.
   await page.reload();
-  await expect(page.getByRole('heading', { name: 'Welcome, Priya' })).toBeVisible();
   await switchProfile(page);
-  await expect(profileList(page).getByRole('listitem')).toHaveCount(6);
+  await expect(profileList(page).getByRole('listitem')).toHaveCount(7);
   await expect(profileList(page).getByRole('button', { name: /Priya/ })).toBeVisible();
 });
 
-test('each profile keeps its own progress and resumes where it stopped', async ({ page }) => {
+test('Loki chooses courses, resets a PIN and removes a profile; Karan is blocked from everything else', async ({
+  page,
+}) => {
   await page.goto('./#/');
-  await pick(page, 'Gayu', '4568');
-  await expect(page.getByRole('heading', { name: 'Welcome, Gayu' })).toBeVisible();
+  await pick(page, 'Karan', '2030');
+  // Karan has no courses yet: a lesson address is blocked, and there is no Manage page.
+  await page.goto('./#/lesson/idempotency-keys');
+  await expect(page.getByRole('heading', { name: 'Not available for this profile' })).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Manage' })).toHaveCount(0);
+  await page.goto('./#/manage');
+  await expect(page.getByRole('heading', { name: 'Not available for this profile' })).toBeVisible();
+
+  await switchProfile(page);
+  await pick(page, 'Loki', '4568');
+  await page.getByRole('link', { name: 'Manage' }).click();
+  const karan = page.getByRole('region', { name: 'Karan' });
+  await karan.getByLabel('API testing', { exact: false }).first().check();
+  await switchProfile(page);
+  await pick(page, 'Karan', '2030');
   await page.goto('./#/lesson/idempotency-keys');
   await expect(page.getByRole('heading', { level: 1, name: LESSON })).toBeVisible();
-  await page.goto('./#/');
-  await expect(page.getByRole('link', { name: 'Resume study' })).toBeVisible();
+  // A course that was not ticked is still blocked by its address.
+  await page.goto('./#/lesson/test-design-techniques');
+  await expect(page.getByRole('heading', { name: 'Not available for this profile' })).toBeVisible();
+  await page.goto('./#/learn?subject=foundations');
+  await expect(page.getByRole('heading', { name: 'Not available for this profile' })).toBeVisible();
 
+  // Loki resets Karan's changed PIN and removes Raji.
   await switchProfile(page);
-  await pick(page, 'Kishore', '2030');
-  await expect(page.getByRole('heading', { name: 'Welcome, Kishore' })).toBeVisible();
-  await expect(page.getByRole('link', { name: 'Resume study' })).toHaveCount(0);
-  await expect(page.getByRole('heading', { name: 'Start here' })).toBeVisible();
+  await pick(page, 'Loki', '4568');
+  await page.getByRole('link', { name: 'Manage' }).click();
+  await page
+    .getByRole('region', { name: 'Karan' })
+    .getByRole('button', { name: /Reset PIN/ })
+    .click();
+  await expect(page.getByRole('status')).toContainText("Karan's PIN was reset to 2030");
+  await page.getByRole('region', { name: 'Raji' }).getByRole('button', { name: 'Remove profile' }).click();
+  await page.getByRole('button', { name: 'Confirm remove Raji' }).click();
+  await switchProfile(page);
+  await expect(profileList(page).getByRole('button', { name: /Raji/ })).toHaveCount(0);
+});
 
-  await switchProfile(page);
-  await pick(page, 'Gayu', '4568');
-  await page.getByRole('link', { name: 'Resume study' }).click();
-  await expect(page.getByRole('heading', { level: 1, name: LESSON })).toBeVisible();
+test.describe('profiles with course access', () => {
+  const access = { gayu: ['api-testing'], kishore: ['api-testing'] };
+  const profiles = {
+    activeUserId: null,
+    seedVersion: 2,
+    access,
+    profiles: { loki: { firstName: 'Loki' }, gayu: { firstName: 'Gayu' }, kishore: { firstName: 'Kishore' } },
+  };
+  test.use({
+    storageState: {
+      cookies: [],
+      origins: [
+        {
+          origin: 'http://localhost:4173',
+          localStorage: [{ name: 'learnerapp.profiles.v1', value: JSON.stringify(profiles) }],
+        },
+      ],
+    },
+  });
+  test('each profile keeps its own progress and resumes where it stopped', async ({ page }) => {
+    await page.goto('./#/');
+    await pick(page, 'Gayu', '4568');
+    await expect(page.getByRole('heading', { name: 'Welcome, Gayu' })).toBeVisible();
+    await page.goto('./#/lesson/idempotency-keys');
+    await expect(page.getByRole('heading', { level: 1, name: LESSON })).toBeVisible();
+    await page.goto('./#/');
+    await expect(page.getByRole('link', { name: 'Resume study' })).toBeVisible();
+
+    await switchProfile(page);
+    await pick(page, 'Kishore', '2030');
+    await expect(page.getByRole('heading', { name: 'Welcome, Kishore' })).toBeVisible();
+    await expect(page.getByRole('link', { name: 'Resume study' })).toHaveCount(0);
+    await expect(page.getByRole('heading', { name: 'Start here' })).toBeVisible();
+
+    await switchProfile(page);
+    await pick(page, 'Gayu', '4568');
+    await page.getByRole('link', { name: 'Resume study' }).click();
+    await expect(page.getByRole('heading', { level: 1, name: LESSON })).toBeVisible();
+  });
 });
 
 test('a profile needs its PIN; a wrong PIN, a PIN change and the forgot-PIN email', async ({ page }) => {

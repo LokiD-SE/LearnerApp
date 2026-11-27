@@ -11,7 +11,13 @@ import { STORAGE_KEY, type KeyValueStore } from './storage';
 
 export const PROFILES_KEY = 'learnerapp.profiles.v1';
 export const PROFILES_CORRUPT_PREFIX = 'learnerapp.profiles.corrupt.';
-export const DEFAULT_PROFILES = ['Loki', 'Gayu', 'Kishore', 'Saurabh', 'Raji'] as const;
+export const DEFAULT_PROFILES = ['Loki', 'Gayu', 'Kishore', 'Saurabh', 'Raji', 'Karan'] as const;
+/** Profiles added to the defaults after release; browsers saved before then get them once. */
+const LATER_DEFAULTS: Record<number, string[]> = { 2: ['Karan'] };
+export const SEED_VERSION = 2;
+/** The only profile that manages the others: PINs, profiles and which courses each may open. */
+export const OWNER_ID = 'loki';
+export const isOwner = (id: string | null) => id === OWNER_ID;
 /** The profile that inherits progress saved before profiles existed. */
 export const LEGACY_PROFILE_ID = 'loki';
 export const MAX_NAME_LENGTH = 30;
@@ -32,6 +38,9 @@ const ProfileSchema = z.object({
 export const ProfilesStateSchema = z.object({
   activeUserId: z.string().nullable().default(null),
   profiles: z.record(z.string(), ProfileSchema),
+  /** Subject (course) ids each non-owner profile may open. No entry = nothing. The owner is not listed. */
+  access: z.record(z.string(), z.array(z.string())).default({}),
+  seedVersion: z.number().int().default(1),
 });
 
 export type Profile = z.infer<typeof ProfileSchema>;
@@ -50,7 +59,41 @@ export const profileId = (firstName: string) => firstName.toLowerCase();
 export const defaultProfiles = (): ProfilesState => ({
   activeUserId: null,
   profiles: Object.fromEntries(DEFAULT_PROFILES.map((name) => [profileId(name), newProfile(name)])),
+  access: {},
+  seedVersion: SEED_VERSION,
 });
+
+/** The subjects a profile may open; null means all of them (the owner only). */
+export const allowedSubjects = (state: ProfilesState, id: string): ReadonlySet<string> | null =>
+  isOwner(id) ? null : new Set(state.access[id] ?? []);
+
+/** Owner only: sets which subjects a non-owner profile may open. */
+export function setAccess(
+  state: ProfilesState,
+  actor: string,
+  id: string,
+  subjects: string[],
+): ProfilesState {
+  if (!isOwner(actor) || isOwner(id) || !state.profiles[id]) return state;
+  return { ...state, access: { ...state.access, [id]: [...new Set(subjects)].sort() } };
+}
+
+/** Owner only: adds a profile (with no course access) without signing it in. */
+export function addProfileAs(state: ProfilesState, actor: string, firstName: string): ProfilesState {
+  if (!isOwner(actor)) return state;
+  const id = profileId(firstName);
+  return { ...state, profiles: { ...state.profiles, [id]: newProfile(firstName) } };
+}
+
+/** Owner only: removes a profile and its access. The owner cannot be removed. */
+export function removeProfile(state: ProfilesState, actor: string, id: string): ProfilesState {
+  if (!isOwner(actor) || isOwner(id) || !state.profiles[id]) return state;
+  const profiles = { ...state.profiles };
+  delete profiles[id];
+  const access = { ...state.access };
+  delete access[id];
+  return { ...state, profiles, access, activeUserId: state.activeUserId === id ? null : state.activeUserId };
+}
 
 /**
  * A new profile's name: trimmed, one word of letters only, first letter capitalised.
@@ -77,7 +120,7 @@ export function validateFirstName(
 /** Adds a profile and signs it in. The name must already have passed validateFirstName. */
 export function addProfile(state: ProfilesState, firstName: string): ProfilesState {
   const id = profileId(firstName);
-  return { activeUserId: id, profiles: { ...state.profiles, [id]: newProfile(firstName) } };
+  return { ...state, activeUserId: id, profiles: { ...state.profiles, [id]: newProfile(firstName) } };
 }
 
 export function signIn(state: ProfilesState, id: string): ProfilesState {
@@ -144,6 +187,16 @@ export function loadProfiles(store: KeyValueStore | undefined, now: Date = new D
   const parsed = ProfilesStateSchema.safeParse(json);
   if (parsed.success) {
     const state = parsed.data;
+    // Defaults added after release appear once; a profile removed later stays removed.
+    for (let v = state.seedVersion + 1; v <= SEED_VERSION; v++) {
+      for (const name of LATER_DEFAULTS[v] ?? []) {
+        if (!state.profiles[profileId(name)]) state.profiles[profileId(name)] = newProfile(name);
+      }
+    }
+    if (state.seedVersion < SEED_VERSION) {
+      state.seedVersion = SEED_VERSION;
+      saveProfiles(store, state);
+    }
     // A signed-in profile that no longer exists means nobody is signed in.
     if (state.activeUserId !== null && !state.profiles[state.activeUserId]) state.activeUserId = null;
     return { state };

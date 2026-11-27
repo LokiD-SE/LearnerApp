@@ -3,6 +3,11 @@ import {
   NAME_RULE_ERROR,
   PROFILES_KEY,
   addProfile,
+  addProfileAs,
+  allowedSubjects,
+  removeProfile,
+  saveProfiles,
+  setAccess,
   defaultProfiles,
   loadProfiles,
   progressKey,
@@ -16,7 +21,7 @@ import { STORAGE_KEY } from '../../src/store/storage';
 import { at, memoryStore } from './helpers';
 
 describe('profiles', () => {
-  it('a fresh browser gets the five default profiles, nobody signed in, and saves them', () => {
+  it('a fresh browser gets the six default profiles, nobody signed in, and saves them', () => {
     const store = memoryStore();
     const { state, warning } = loadProfiles(store);
     expect(warning).toBeUndefined();
@@ -27,6 +32,7 @@ describe('profiles', () => {
       'Kishore',
       'Saurabh',
       'Raji',
+      'Karan',
     ]);
     expect(state.profiles.loki).toEqual({
       firstName: 'Loki',
@@ -106,5 +112,36 @@ describe('profiles', () => {
     expect(progressPercentage(1, 3)).toBe(33);
     expect(progressPercentage(67, 67)).toBe(100);
     expect(progressPercentage(0, 0)).toBe(0);
+  });
+});
+
+describe('owner control', () => {
+  it('only Loki manages: others cannot add, remove or grant', () => {
+    const base = defaultProfiles();
+    expect(addProfileAs(base, 'gayu', 'Priya')).toBe(base);
+    expect(removeProfile(base, 'gayu', 'karan')).toBe(base);
+    expect(setAccess(base, 'karan', 'gayu', ['java'])).toBe(base);
+    expect(removeProfile(base, 'loki', 'loki')).toBe(base);
+  });
+  it('Loki grants courses, adds and removes; removal clears access and sign-in', () => {
+    let state = addProfileAs(defaultProfiles(), 'loki', 'Priya');
+    expect(state.activeUserId).toBeNull();
+    state = setAccess(state, 'loki', 'priya', ['java', 'java', 'api-testing']);
+    expect(state.access.priya).toEqual(['api-testing', 'java']);
+    expect(allowedSubjects(state, 'loki')).toBeNull();
+    expect([...allowedSubjects(state, 'karan')!]).toEqual([]);
+    state = removeProfile({ ...state, activeUserId: 'priya' }, 'loki', 'priya');
+    expect(state.profiles.priya).toBeUndefined();
+    expect(state.access.priya).toBeUndefined();
+    expect(state.activeUserId).toBeNull();
+  });
+  it('Karan is added once to a browser saved before he existed, and stays removed after', () => {
+    const old = { activeUserId: null, profiles: { loki: { firstName: 'Loki' } } };
+    const store = memoryStore({ [PROFILES_KEY]: JSON.stringify(old) });
+    const { state } = loadProfiles(store);
+    expect(state.profiles.karan?.firstName).toBe('Karan');
+    const removed = removeProfile(state, 'loki', 'karan');
+    saveProfiles(store, removed);
+    expect(loadProfiles(store).state.profiles.karan).toBeUndefined();
   });
 });
