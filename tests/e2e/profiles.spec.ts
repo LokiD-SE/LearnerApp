@@ -1,4 +1,7 @@
+import { readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
+import { parse } from 'yaml';
 
 /**
  * Profiles on a shared device: the five default profiles on a fresh browser, adding one with the
@@ -7,6 +10,18 @@ import { expect, test, type Page } from '@playwright/test';
 
 // A fresh browser: nobody signed in, no profiles saved yet.
 test.use({ storageState: { cookies: [], origins: [] } });
+
+// The published access list (content/access.yaml) is real content that the owner edits, so tests read it
+// instead of assuming who may open what.
+const lessonsDir = join(import.meta.dirname, '..', '..', 'content', 'lessons');
+const published = parse(
+  readFileSync(join(import.meta.dirname, '..', '..', 'content', 'access.yaml'), 'utf8'),
+) as Record<string, string[]>;
+const courses = readdirSync(lessonsDir);
+const lessonOf = (course: string) =>
+  readdirSync(join(lessonsDir, course))
+    .find((f) => f.endsWith('.yaml'))!
+    .replace(/\.yaml$/, '');
 
 const LESSON = 'Idempotency keys and duplicate payment requests';
 const profileList = (page: Page) => page.getByRole('list', { name: 'Profiles' });
@@ -46,15 +61,21 @@ test('a fresh browser shows the six profiles; only Loki adds one, with the name 
   await expect(profileList(page).getByRole('button', { name: /Priya/ })).toBeVisible();
 });
 
-test('a fresh browser (incognito, another device) gives every profile the published courses', async ({
+test('a fresh browser (incognito, another device) gives a profile exactly its published courses', async ({
   page,
 }) => {
+  const list = published.saurabh ?? [];
+  const allowed = list.includes('*') ? courses : list.filter((c) => courses.includes(c));
+  const blocked = courses.filter((c) => !allowed.includes(c));
+  expect(allowed.length, 'Saurabh needs at least one published course').toBeGreaterThan(0);
   await page.goto('./#/');
   await pick(page, 'Saurabh', '2030');
-  await page.goto('./#/lesson/idempotency-keys');
-  await expect(page.getByRole('heading', { level: 1, name: LESSON })).toBeVisible();
-  await page.goto('./#/lesson/test-design-techniques');
+  await page.goto(`./#/lesson/${lessonOf(allowed[0]!)}`);
   await expect(page.getByRole('heading', { level: 1 })).not.toHaveText('Not available for this profile');
+  if (blocked.length > 0) {
+    await page.goto(`./#/lesson/${lessonOf(blocked[0]!)}`);
+    await expect(page.getByRole('heading', { name: 'Not available for this profile' })).toBeVisible();
+  }
   await expect(page.getByRole('link', { name: 'Manage' })).toHaveCount(0);
   await page.goto('./#/manage');
   await expect(page.getByRole('heading', { name: 'Not available for this profile' })).toBeVisible();
@@ -66,8 +87,8 @@ test('Loki chooses courses, resets a PIN and removes a profile; Karan is blocked
   await page.goto('./#/');
   await pick(page, 'Loki', '4568');
   await page.getByRole('link', { name: 'Manage' }).click();
-  // The generated access file starts as the published one.
-  await expect(page.getByLabel('access.yaml')).toHaveValue(/karan: \['\*'\]/);
+  // The generated access file starts from the published one.
+  await expect(page.getByLabel('access.yaml')).toHaveValue(/^karan: \[/m);
   const karan = page.getByRole('region', { name: 'Karan' });
   await karan.getByRole('button', { name: 'Allow none' }).click();
   await expect(page.getByLabel('access.yaml')).toHaveValue(/karan: \[\]/);
