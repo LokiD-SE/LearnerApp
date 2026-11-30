@@ -5,6 +5,8 @@ import {
   addProfile,
   addProfileAs,
   allowedSubjects,
+  grantedSubjects,
+  resetToPublishedAccess,
   removeProfile,
   saveProfiles,
   setAccess,
@@ -115,6 +117,25 @@ describe('profiles', () => {
   });
 });
 
+describe('published access', () => {
+  const published = { gayu: ['*'], karan: ['java'] };
+  it('a fresh browser uses the published list; "*" means every course; unlisted means none', () => {
+    const state = defaultProfiles();
+    expect(allowedSubjects(state, 'gayu', published)).toBeNull();
+    expect([...allowedSubjects(state, 'karan', published)!]).toEqual(['java']);
+    expect([...allowedSubjects(state, 'raji', published)!]).toEqual([]);
+    expect(allowedSubjects(state, 'loki', published)).toBeNull();
+  });
+  it("the owner's choice in this browser wins, and can be dropped", () => {
+    let state = setAccess(defaultProfiles(), 'loki', 'gayu', ['api-testing']);
+    expect([...allowedSubjects(state, 'gayu', published)!]).toEqual(['api-testing']);
+    expect([...grantedSubjects(defaultProfiles(), 'gayu', ['a', 'b'], published)]).toEqual(['a', 'b']);
+    expect(resetToPublishedAccess(state, 'gayu')).toBe(state);
+    state = resetToPublishedAccess(state, 'loki');
+    expect(allowedSubjects(state, 'gayu', published)).toBeNull();
+  });
+});
+
 describe('owner control', () => {
   it('only Loki manages: others cannot add, remove or grant', () => {
     const base = defaultProfiles();
@@ -130,6 +151,10 @@ describe('owner control', () => {
     expect(state.access.priya).toEqual(['api-testing', 'java']);
     expect(allowedSubjects(state, 'loki')).toBeNull();
     expect([...allowedSubjects(state, 'karan')!]).toEqual([]);
+    // An added profile starts with nothing, even if its name is in the published file.
+    expect([
+      ...allowedSubjects(addProfileAs(defaultProfiles(), 'loki', 'Gayu'), 'gayu', { gayu: ['*'] })!,
+    ]).toEqual([]);
     state = removeProfile({ ...state, activeUserId: 'priya' }, 'loki', 'priya');
     expect(state.profiles.priya).toBeUndefined();
     expect(state.access.priya).toBeUndefined();

@@ -46,12 +46,34 @@ test('a fresh browser shows the six profiles; only Loki adds one, with the name 
   await expect(profileList(page).getByRole('button', { name: /Priya/ })).toBeVisible();
 });
 
+test('a fresh browser (incognito, another device) gives every profile the published courses', async ({
+  page,
+}) => {
+  await page.goto('./#/');
+  await pick(page, 'Saurabh', '2030');
+  await page.goto('./#/lesson/idempotency-keys');
+  await expect(page.getByRole('heading', { level: 1, name: LESSON })).toBeVisible();
+  await page.goto('./#/lesson/test-design-techniques');
+  await expect(page.getByRole('heading', { level: 1 })).not.toHaveText('Not available for this profile');
+  await expect(page.getByRole('link', { name: 'Manage' })).toHaveCount(0);
+  await page.goto('./#/manage');
+  await expect(page.getByRole('heading', { name: 'Not available for this profile' })).toBeVisible();
+});
+
 test('Loki chooses courses, resets a PIN and removes a profile; Karan is blocked from everything else', async ({
   page,
 }) => {
   await page.goto('./#/');
+  await pick(page, 'Loki', '4568');
+  await page.getByRole('link', { name: 'Manage' }).click();
+  // The generated access file starts as the published one.
+  await expect(page.getByLabel('access.yaml')).toHaveValue(/karan: \['\*'\]/);
+  const karan = page.getByRole('region', { name: 'Karan' });
+  await karan.getByRole('button', { name: 'Allow none' }).click();
+  await expect(page.getByLabel('access.yaml')).toHaveValue(/karan: \[\]/);
+  await switchProfile(page);
   await pick(page, 'Karan', '2030');
-  // Karan has no courses yet: a lesson address is blocked, and there is no Manage page.
+  // Karan has no courses now: a lesson address is blocked, and there is no Manage page.
   await page.goto('./#/lesson/idempotency-keys');
   await expect(page.getByRole('heading', { name: 'Not available for this profile' })).toBeVisible();
   await expect(page.getByRole('link', { name: 'Manage' })).toHaveCount(0);
@@ -61,7 +83,6 @@ test('Loki chooses courses, resets a PIN and removes a profile; Karan is blocked
   await switchProfile(page);
   await pick(page, 'Loki', '4568');
   await page.getByRole('link', { name: 'Manage' }).click();
-  const karan = page.getByRole('region', { name: 'Karan' });
   await karan.getByLabel('API testing', { exact: false }).first().check();
   await switchProfile(page);
   await pick(page, 'Karan', '2030');

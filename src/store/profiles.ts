@@ -38,7 +38,7 @@ const ProfileSchema = z.object({
 export const ProfilesStateSchema = z.object({
   activeUserId: z.string().nullable().default(null),
   profiles: z.record(z.string(), ProfileSchema),
-  /** Subject (course) ids each non-owner profile may open. No entry = nothing. The owner is not listed. */
+  /** This browser's own course choices (set in Manage); a profile without an entry uses content/access.yaml. */
   access: z.record(z.string(), z.array(z.string())).default({}),
   seedVersion: z.number().int().default(1),
 });
@@ -63,9 +63,38 @@ export const defaultProfiles = (): ProfilesState => ({
   seedVersion: SEED_VERSION,
 });
 
-/** The subjects a profile may open; null means all of them (the owner only). */
-export const allowedSubjects = (state: ProfilesState, id: string): ReadonlySet<string> | null =>
-  isOwner(id) ? null : new Set(state.access[id] ?? []);
+/** Marks "every course" in an access list, so courses added later are included. */
+const ALL = '*';
+
+/**
+ * The access list that applies to a profile: the owner's choice saved in this browser if there is one,
+ * otherwise the list published with the app (content/access.yaml), otherwise nothing.
+ */
+export const accessList = (state: ProfilesState, id: string, published: Record<string, string[]> = {}) =>
+  state.access[id] ?? published[id] ?? [];
+
+/** The subjects a profile may open; null means all of them (the owner, or a list containing '*'). */
+export const allowedSubjects = (
+  state: ProfilesState,
+  id: string,
+  published: Record<string, string[]> = {},
+): ReadonlySet<string> | null => {
+  if (isOwner(id)) return null;
+  const list = accessList(state, id, published);
+  return list.includes(ALL) ? null : new Set(list);
+};
+
+/** Like allowedSubjects, but with '*' spelled out as every id in allIds (for ticking checkboxes). */
+export const grantedSubjects = (
+  state: ProfilesState,
+  id: string,
+  allIds: readonly string[],
+  published: Record<string, string[]> = {},
+): ReadonlySet<string> => allowedSubjects(state, id, published) ?? new Set(allIds);
+
+/** Owner only: drops this browser's own choices so the published access list applies again. */
+export const resetToPublishedAccess = (state: ProfilesState, actor: string): ProfilesState =>
+  isOwner(actor) ? { ...state, access: {} } : state;
 
 /** Owner only: sets which subjects a non-owner profile may open. */
 export function setAccess(
@@ -82,7 +111,12 @@ export function setAccess(
 export function addProfileAs(state: ProfilesState, actor: string, firstName: string): ProfilesState {
   if (!isOwner(actor)) return state;
   const id = profileId(firstName);
-  return { ...state, profiles: { ...state.profiles, [id]: newProfile(firstName) } };
+  // An explicit empty list, so a name that is also in content/access.yaml does not inherit that access.
+  return {
+    ...state,
+    profiles: { ...state.profiles, [id]: newProfile(firstName) },
+    access: { ...state.access, [id]: [] },
+  };
 }
 
 /** Owner only: removes a profile and its access. The owner cannot be removed. */

@@ -1,4 +1,5 @@
 import { useEffect, useMemo } from 'preact/hooks';
+import { ACCESS_BASELINE } from '../content/access';
 import { restrictIndex } from '../content/restrict';
 import type { ValidationResult } from '../content/validate';
 import { applyUpdate, dismissOfflineStatus, useOfflineStatus } from '../pwa/register';
@@ -37,7 +38,7 @@ export function App({ content }: { content: ValidationResult }) {
 function SignedIn({ content }: { content: Extract<ValidationResult, { ok: true }> }) {
   const { state, store } = useProfiles();
   const id = state.activeUserId;
-  const allowed = id ? allowedSubjects(state, id) : null;
+  const allowed = id ? allowedSubjects(state, id, ACCESS_BASELINE) : null;
   const allowedKey = allowed ? [...allowed].sort().join(',') : '*';
   // A restricted profile gets an index with the other courses removed, so nothing else can be reached.
   const visible = useMemo(
