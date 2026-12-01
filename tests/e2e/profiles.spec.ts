@@ -18,6 +18,11 @@ const published = parse(
   readFileSync(join(import.meta.dirname, '..', '..', 'content', 'access.yaml'), 'utf8'),
 ) as Record<string, string[]>;
 const courses = readdirSync(lessonsDir);
+const stageCount = (
+  parse(readFileSync(join(import.meta.dirname, '..', '..', 'content', 'curriculum.yaml'), 'utf8')) as {
+    stages: unknown[];
+  }
+).stages.length;
 const lessonOf = (course: string) =>
   readdirSync(join(lessonsDir, course))
     .find((f) => f.endsWith('.yaml'))!
@@ -70,6 +75,13 @@ test('a fresh browser (incognito, another device) gives a profile exactly its pu
   expect(allowed.length, 'Saurabh needs at least one published course').toBeGreaterThan(0);
   await page.goto('./#/');
   await pick(page, 'Saurabh', '2030');
+  // The home page's stages list only stages that hold a lesson he may open.
+  const stages = page.locator('.stage-list > li');
+  await expect(stages.first()).toBeVisible();
+  if (blocked.length > 0) expect(await stages.count()).toBeLessThan(stageCount);
+  for (const link of await stages.getByRole('link', { name: 'See lessons' }).all()) {
+    await expect(link).toBeVisible();
+  }
   await page.goto(`./#/lesson/${lessonOf(allowed[0]!)}`);
   await expect(page.getByRole('heading', { level: 1 })).not.toHaveText('Not available for this profile');
   if (blocked.length > 0) {

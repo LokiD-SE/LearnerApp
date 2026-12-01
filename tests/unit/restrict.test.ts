@@ -14,6 +14,13 @@ describe('restrictIndex', () => {
     for (const mod of index.modules.values()) expect(mod.subjectId).toBe('api-testing');
     expect(index.lessons.has('test-design-techniques')).toBe(false);
   });
+  it('lists only the stages that still have an allowed lesson', () => {
+    const used = new Set([...index.refs.values()].map((ref) => ref.stageId));
+    expect(index.curriculum.stages.length).toBeGreaterThan(0);
+    expect(index.curriculum.stages.length).toBeLessThan(full.curriculum.stages.length);
+    for (const stage of index.curriculum.stages) expect(used.has(stage.id)).toBe(true);
+    expect(restrictIndex(full, new Set()).curriculum.stages).toEqual([]);
+  });
   it('leaves no dangling prerequisite, next, path or concept reference', () => {
     for (const lesson of index.lessons.values()) {
       for (const id of [...lesson.prerequisites, ...lesson.next]) expect(index.refs.has(id)).toBe(true);

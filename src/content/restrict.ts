@@ -24,8 +24,11 @@ export function restrictIndex(index: ContentIndex, allowed: ReadonlySet<string>)
   const conceptLesson = new Map([...index.conceptLesson].filter(([, lessonId]) => lessons.has(lessonId)));
   // A path is available only when every lesson in it is.
   const paths = index.curriculum.paths.filter((path) => path.lessons.every((id) => refs.has(id)));
+  // A stage with none of the allowed lessons is hidden too, so the home page lists only what they can open.
+  const stageIds = new Set([...refs.values()].map((ref) => ref.stageId));
   const curriculum = {
     ...index.curriculum,
+    stages: index.curriculum.stages.filter((s) => stageIds.has(s.id)),
     subjects: index.curriculum.subjects.filter((s) => allowed.has(s.id)),
     paths,
   };
