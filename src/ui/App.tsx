@@ -13,7 +13,7 @@ import {
 } from '../store/profiles';
 import { useProfiles } from '../store/ProfilesContext';
 import { ProgressProvider, useProgress } from '../store/ProgressContext';
-import { dueReviews, lessonStatus } from '../store/selectors';
+import { lessonStatus, reviewPlan } from '../store/selectors';
 import { HomePage } from './pages/HomePage';
 import { InterviewHomePage } from './pages/InterviewHomePage';
 import { InterviewPage } from './pages/InterviewPage';
@@ -84,7 +84,7 @@ function Shell({
   const { state, now, warning, dismissWarning } = useProgress();
   const profiles = useProfiles();
   const firstName = profiles.state.profiles[profileId]?.firstName ?? profileId;
-  const due = dueReviews(index, state, now()).length;
+  const due = reviewPlan(index, state, now()).session.length;
   const offline = useOfflineStatus();
 
   // Keep the profile screen's summary in step with this profile's progress.

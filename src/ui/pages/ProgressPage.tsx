@@ -6,6 +6,7 @@ import { conceptRows, lessonStatus, weakConcepts } from '../../store/selectors';
 import type { ProgressState } from '../../store/state';
 import { exportProgress, parseProgress } from '../../store/storage';
 import { MasteryBadge, StatusBadge, formatDate, percent } from '../components/Badges';
+import { SyncPanel } from '../components/SyncPanel';
 import { href } from '../router';
 
 export function ProgressPage({ index }: { index: ContentIndex }) {
@@ -209,6 +210,8 @@ export function ProgressPage({ index }: { index: ContentIndex }) {
           </div>
         )}
       </section>
+
+      <SyncPanel />
 
       <section>
         <h2>Back up or move your progress</h2>

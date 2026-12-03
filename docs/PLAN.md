@@ -270,7 +270,26 @@ owner chose about 30 lessons each, real JMeter and Locust runs, and a deliberate
   mermaid labels, no 13-19 digit runs (elide JMeter epoch-ms), Locust totals from `--json-file` not
   `_stats.csv`, rates over the active span, never `import locust` in pytest, probes that find the flaw and stay
   quiet when it is fixed.
-- [ ] Interview question bank entries for both tracks.
+- [x] Interview question bank entries for both tracks (19 performance and 21 security questions, with competencies).
+
+## Increment 11 - audit follow-up: fair assessment, review limit, free sync, Playwright (2026-12-02)
+
+Started from [AUDIT.md](AUDIT.md).
+
+- [x] **Assessment integrity.** Multiple-choice options are shuffled (seeded; stable while a question is open, new each
+      attempt), for lessons, reviews and placement. A multiple-choice answer can no longer be the only practical
+      evidence for Proficient when the concept has a non-choice practical item. The correct option was first in 97% of
+      questions and the unique longest in 79%; the longest-option cue was rebalanced in batches of lessons (see below).
+- [x] **Daily review limit.** Default 30 (10 to no limit), forgotten items first, then the most overdue, a "review more"
+      option and a seven-day forecast.
+- [x] **Evidence is not lost.** `compactAttempts` keeps what mastery reads when the attempt log is trimmed.
+- [x] **Free sync.** Optional, opt-in sync through the learner's own encrypted GitHub gist (`src/sync/`): fine-grained token
+      with only the Gists permission, AES-256-GCM with a passphrase, merge that never loses evidence.
+- [x] **Playwright expansion (Track H).** Six lessons, 4 to 10 in the course: authentication and storage state, projects
+      and configuration, parallel runs and flaky tests, CI and reporting, visual and ARIA snapshots, and a capstone with
+      a Playwright interview bank (19 questions) and competency. Eighteen new coding exercises in `practice/playwright`.
+- [x] Tools: `scripts/mcq-length-report.mjs` (measures the longest- and shortest-option cues) and `scripts/mcq-guard.mjs`
+      (a rebalance may change only option text and feedback). `tests/unit/mcq-balance.test.ts` is a ratchet.
 
 ## Next increments
 

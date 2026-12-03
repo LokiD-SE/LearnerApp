@@ -85,4 +85,43 @@ describe('conceptMastery', () => {
   it('ignores evidence for items that are not part of the concept', () => {
     expect(conceptMastery(items, [{ ...ev('l/mcq', 1), key: 'other/x' }]).level).toBe('not-started');
   });
+
+  describe('multiple choice as practical evidence', () => {
+    const at = (credit: number, key: string, skill: Evidence['skill']): Evidence => ({
+      key,
+      skill,
+      credit,
+      selfAssessed: false,
+      mode: 'lesson',
+      at: new Date(t0).toISOString(),
+      firstTry: true,
+    });
+
+    it('does not satisfy the practical condition when the concept has a non-choice practical item', () => {
+      const mixed: ConceptItem[] = [
+        { key: 'l/q', skill: 'application', choice: true },
+        { key: 'l/task', skill: 'application' },
+      ];
+      const m = conceptMastery(mixed, [at(1, 'l/q', 'application'), at(1, 'l/task', 'application')]);
+      expect(m.practical).toBe(true);
+      const onlyChoice = conceptMastery(mixed, [at(1, 'l/q', 'application')]);
+      expect(onlyChoice.practical).toBe(false);
+      expect(onlyChoice.level).not.toBe('proficient');
+    });
+
+    it('still counts when multiple choice is the only practical kind in the concept', () => {
+      const choiceOnly: ConceptItem[] = [
+        { key: 'l/q1', skill: 'application', choice: true },
+        { key: 'l/q2', skill: 'analysis', choice: true },
+      ];
+      const m = conceptMastery(choiceOnly, [at(1, 'l/q1', 'application'), at(1, 'l/q2', 'analysis')]);
+      expect(m.practical).toBe(true);
+      expect(m.level).toBe('proficient');
+    });
+
+    it('treats items without the flag as non-choice (older callers)', () => {
+      const m = conceptMastery(items, [ev('l/debug', 1)]);
+      expect(m.practical).toBe(true);
+    });
+  });
 });

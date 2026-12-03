@@ -2,17 +2,18 @@
 
 ## Decisions
 
-| Decision    | Choice                                                            | Why                                                                                                          | Revisit if                                                                |
-| ----------- | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------- |
-| App shape   | Static single-page app, hash routing                              | The original requirement: everything bundled, works on desktop and mobile, hostable on GitHub Pages for free | Accounts or sync are needed                                               |
-| Stack       | Vite + TypeScript (strict) + Preact                               | Small runtime (~4 KB UI library), fast builds, typed content                                                 | The UI outgrows simple components                                         |
-| Content     | YAML files, validated with zod at dev/build/test time             | Readable to author (Markdown blocks), separate from UI, every reference checked                              | Authoring needs a CMS                                                     |
-| Persistence | `localStorage`, versioned and validated, export/import            | No backend or account; survives reloads and restarts                                                         | Multi-device sync is required                                             |
-| Markdown    | marked + DOMPurify + highlight.js (selected languages)            | Small, safe (raw HTML escaped, output sanitised)                                                             | Rich interactive content is needed                                        |
-| Diagrams    | Mermaid, lazy-loaded chunk, `securityLevel: 'strict'`             | Diagrams as text in content; only pages that use them pay the cost                                           | Bundle size matters more than live rendering - pre-render to SVG at build |
-| Tests       | Vitest (+ jsdom, Testing Library), Playwright on installed Chrome | Unit, integration and journey coverage without downloading browsers                                          | CI needs Playwright's bundled browsers                                    |
-| Offline     | Hand-written service worker, generated at build time, no library  | Precaches the exact build (every lazy chunk), small enough to read in one sitting, no new dependencies       | Caching rules grow (runtime caches, background sync) - consider Workbox   |
-| Node        | 24 LTS via `.nvmrc` (≥ 22.12 required)                            | Current tool versions need it; the system Node 18 is end-of-life                                             | -                                                                         |
+| Decision    | Choice                                                                  | Why                                                                                                                                                        | Revisit if                                                                |
+| ----------- | ----------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| App shape   | Static single-page app, hash routing                                    | The original requirement: everything bundled, works on desktop and mobile, hostable on GitHub Pages for free                                               | Accounts or sync are needed                                               |
+| Stack       | Vite + TypeScript (strict) + Preact                                     | Small runtime (~4 KB UI library), fast builds, typed content                                                                                               | The UI outgrows simple components                                         |
+| Content     | YAML files, validated with zod at dev/build/test time                   | Readable to author (Markdown blocks), separate from UI, every reference checked                                                                            | Authoring needs a CMS                                                     |
+| Persistence | `localStorage`, versioned and validated, export/import                  | No backend or account; survives reloads and restarts                                                                                                       | Multi-device sync is required                                             |
+| Markdown    | marked + DOMPurify + highlight.js (selected languages)                  | Small, safe (raw HTML escaped, output sanitised)                                                                                                           | Rich interactive content is needed                                        |
+| Diagrams    | Mermaid, lazy-loaded chunk, `securityLevel: 'strict'`                   | Diagrams as text in content; only pages that use them pay the cost                                                                                         | Bundle size matters more than live rendering - pre-render to SVG at build |
+| Tests       | Vitest (+ jsdom, Testing Library), Playwright on installed Chrome       | Unit, integration and journey coverage without downloading browsers                                                                                        | CI needs Playwright's bundled browsers                                    |
+| Sync        | Optional: the learner's own encrypted GitHub gist, merged on the device | Free (no server of ours), private to the learner (AES-256-GCM, passphrase never stored), works from a static site (the Gist API allows cross-origin calls) | The gist API changes, or sync is needed without a GitHub account          |
+| Offline     | Hand-written service worker, generated at build time, no library        | Precaches the exact build (every lazy chunk), small enough to read in one sitting, no new dependencies                                                     | Caching rules grow (runtime caches, background sync) - consider Workbox   |
+| Node        | 24 LTS via `.nvmrc` (≥ 22.12 required)                                  | Current tool versions need it; the system Node 18 is end-of-life                                                                                           | -                                                                         |
 
 ## Layers
 
@@ -25,6 +26,7 @@ src/store (profiles.ts → ProfilesContext: who is signed in, one progress key p
            state.ts pure updates → ProgressContext → localStorage via storage.ts; selectors.ts derived views;
            adaptive.ts remediation and practice sessions; interviews.ts interview generation, scoring, reports)
                                                               │
+src/sync (optional: envelope.ts AES-GCM, merge.ts, gist.ts, engine.ts) ◄─ progress in, merged progress out
 src/ui (router, Markdown/Mermaid, components, pages) ◄────────┘
 ```
 
@@ -64,10 +66,22 @@ src/ui (router, Markdown/Mermaid, components, pages) ◄────────
   ProgressProvider is remounted per profile, so a profile only ever loads and saves its own progress. The
   profile list holds a summary for the profile screen, recomputed from progress whenever it changes.
 
+- **Sync** (`src/sync/`, `src/ui/components/SyncPanel.tsx`). Off by default. `envelope.ts` compresses the
+  progress JSON (gzip) and encrypts it with AES-256-GCM under a key derived from the learner's passphrase
+  (PBKDF2-HMAC-SHA-256, 600,000 iterations, a fresh salt and IV per file; the format fields are authenticated;
+  a file asking for more than 2,000,000 iterations is refused). `gist.ts` is a small GitHub Gist client (find by
+  description, create, read one file, write one file) taking an injectable `fetch`. `engine.ts` pulls the synced
+  copy, merges it with this device (`merge.ts`), pushes only if the merge differs, and never overwrites a copy it
+  could not decrypt. The token needs only the fine-grained account permission "Gists: read and write" and is kept
+  in this browser (`learnerapp.sync.v1`); the passphrase is never stored. A secret gist is unlisted, not private,
+  which is why only ciphertext is put in it. Deletions do not sync (see `merge.ts`); evidence is never lost.
+
 ## Security and privacy
 
 - No network calls at runtime apart from loading the app's own files (and the service worker checking for a
-  new `sw.js`). No analytics, no CDN.
+  new `sw.js`). No analytics, no CDN. **One opt-in exception:** if the learner connects sync (Progress page) and
+  presses "Sync now", the page calls `https://api.github.com` with the learner's own token to read and write one
+  encrypted file in their own gist. Nothing is sent otherwise; the service worker ignores cross-origin requests.
 - Lesson Markdown cannot inject HTML: raw HTML is escaped and the output passes through DOMPurify. User notes
   and answers are rendered as text only.
 - Mermaid runs in strict mode. Diagram source travels as escaped text, never as an attribute (sanitisers strip

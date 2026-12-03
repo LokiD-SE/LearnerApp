@@ -3,11 +3,11 @@ import type { ContentIndex } from '../../content/validate';
 import { useProfiles } from '../../store/ProfilesContext';
 import { useProgress } from '../../store/ProgressContext';
 import {
-  dueReviews,
   lessonStatus,
   minutesLeft,
   pathProgress,
   placementItems,
+  reviewPlan,
   weakConcepts,
 } from '../../store/selectors';
 import { StatusBadge } from '../components/Badges';
@@ -18,7 +18,7 @@ export function HomePage({ index }: { index: ContentIndex }) {
   const { state, now } = useProgress();
   const profiles = useProfiles().state;
   const profile = profiles.activeUserId ? profiles.profiles[profiles.activeUserId] : undefined;
-  const due = dueReviews(index, state, now());
+  const plan = reviewPlan(index, state, now());
   const last = state.lastLessonId ? index.refs.get(state.lastLessonId) : undefined;
   const weak = weakConcepts(index, state).slice(0, 3);
   const lastStatus = last ? lessonStatus(index, state, last.id) : undefined;
@@ -37,8 +37,9 @@ export function HomePage({ index }: { index: ContentIndex }) {
       <header class="hero">
         <h1 tabIndex={-1}>Learn it, practise it, prove it.</h1>
         <p class="lead">
-          Payments testing, API and mobile testing, Java and automation - taught with active recall, spaced
-          repetition, worked examples and practice that has to be done, not just read.
+          Testing and automation (payments, API, mobile, Java, Selenium, Playwright, performance, security),
+          full stack and AI engineering - taught with active recall, spaced repetition, worked examples and
+          practice that has to be done, not just read.
         </p>
       </header>
 
@@ -108,14 +109,26 @@ export function HomePage({ index }: { index: ContentIndex }) {
 
         <section class="card">
           <h2>Review</h2>
-          {due.length > 0 ? (
+          {plan.session.length > 0 ? (
             <>
               <p>
-                <strong>{due.length}</strong> {due.length === 1 ? 'item is' : 'items are'} due. Reviewing at
-                the right moment is what makes knowledge stick.
+                <strong>{plan.session.length}</strong> {plan.session.length === 1 ? 'item' : 'items'} for
+                today's review.
+                {plan.held > 0 && ` ${plan.held} more are due and will wait for tomorrow.`} Reviewing at the
+                right moment is what makes knowledge stick.
               </p>
               <a class="button primary" href={href.review()}>
                 Start review
+              </a>
+            </>
+          ) : plan.held > 0 ? (
+            <>
+              <p>
+                Today's review limit is reached. {plan.held} {plan.held === 1 ? 'item' : 'items'} will be due
+                tomorrow.
+              </p>
+              <a class="button secondary" href={href.review()}>
+                See options
               </a>
             </>
           ) : (

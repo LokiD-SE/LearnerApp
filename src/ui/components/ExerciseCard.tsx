@@ -78,6 +78,8 @@ export function ExerciseCard(props: {
   const [submittedThisView, setSubmittedThisView] = useState(false);
   const [feedback, setFeedback] = useState<Feedback | undefined>();
   const [round, setRound] = useState(0); // remounts the answer inputs on "Try again"
+  // Option order changes with each earlier attempt and each retry, but not while a question is open.
+  const [attemptsOnOpen] = useState(() => stored.attempts);
   const [selfAssessing, setSelfAssessing] = useState(false);
   const feedbackRef = useRef<HTMLDivElement>(null);
 
@@ -170,7 +172,13 @@ export function ExerciseCard(props: {
 
       <div key={round}>
         {exercise.type === 'mcq' && (
-          <McqBody exercise={exercise} idPrefix={key} locked={Boolean(feedback)} onSubmit={submitAuto} />
+          <McqBody
+            exercise={exercise}
+            idPrefix={key}
+            seed={`${key}#${attemptsOnOpen}.${round}`}
+            locked={Boolean(feedback)}
+            onSubmit={submitAuto}
+          />
         )}
         {exercise.type === 'order' && (
           <OrderBody exercise={exercise} locked={Boolean(feedback)} onSubmit={submitAuto} />
@@ -283,11 +291,17 @@ export function McqBody(props: {
   submitLabel?: string;
   exercise: McqExercise;
   idPrefix: string;
+  /** Decides the option order; defaults to the id prefix. Pass something that changes per attempt. */
+  seed?: string;
   locked: boolean;
   onSubmit: (args: SubmitArgs) => void;
 }) {
   const { exercise, idPrefix, locked, onSubmit } = props;
   const multiple = exercise.correct.length > 1;
+  const options = useMemo(
+    () => shuffledOptions(exercise.options, props.seed ?? idPrefix),
+    [exercise, props.seed, idPrefix],
+  );
   const [selected, setSelected] = useState<string[]>([]);
 
   const toggle = (id: string) =>
@@ -327,7 +341,7 @@ export function McqBody(props: {
     <fieldset class="options" disabled={locked}>
       <legend class="sr-only">Answer options</legend>
       {multiple && <p class="instruction">Select every option that applies.</p>}
-      {exercise.options.map((option) => {
+      {options.map((option) => {
         const id = `${idPrefix}-opt-${option.id}`;
         return (
           <label
@@ -360,20 +374,42 @@ export function McqBody(props: {
 
 /* ---------------------------------------------------------------- ordering */
 
-/** Deterministic shuffle (so the page doesn't reshuffle on every render) that never
- * starts in the correct order. */
-export function initialOrder(ids: readonly string[], seed: string): string[] {
+/** A small seeded random generator (FNV-1a hash of the seed, then an integer mix), so a shuffle is
+ * the same on every render of the same question but differs between questions and attempts. */
+function seededRandom(seed: string): () => number {
   let hash = 2166136261;
   for (const char of seed) hash = Math.imul(hash ^ char.charCodeAt(0), 16777619) >>> 0;
-  const next = () => {
+  return () => {
     hash = Math.imul(hash ^ (hash >>> 15), 2246822507) >>> 0;
     return hash / 2 ** 32;
   };
-  const result = [...ids];
+}
+
+/** Fisher-Yates shuffle driven by a seed. */
+function seededShuffle<T>(items: readonly T[], seed: string): T[] {
+  const next = seededRandom(seed);
+  const result = [...items];
   for (let i = result.length - 1; i > 0; i -= 1) {
     const j = Math.floor(next() * (i + 1));
     [result[i], result[j]] = [result[j]!, result[i]!];
   }
+  return result;
+}
+
+/**
+ * The order in which a multiple-choice question shows its options. The content lists the correct
+ * option first, so showing them in source order would let a learner score by always choosing the
+ * first one. The order is stable for a seed (the options must not jump when an answer is checked)
+ * and the seed changes with each attempt, so a position cannot be memorised either.
+ */
+export function shuffledOptions<T extends { id: string }>(options: readonly T[], seed: string): T[] {
+  return seededShuffle(options, `options:${seed}`);
+}
+
+/** Deterministic shuffle (so the page doesn't reshuffle on every render) that never
+ * starts in the correct order. */
+export function initialOrder(ids: readonly string[], seed: string): string[] {
+  const result = seededShuffle(ids, seed);
   if (result.every((id, index) => id === ids[index]) && result.length > 1) result.push(result.shift()!);
   return result;
 }

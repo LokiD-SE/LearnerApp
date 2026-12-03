@@ -8,10 +8,20 @@ import { z } from 'zod';
 import { SKILLS } from '../content/schema';
 import type { Lesson, Skill } from '../content/schema';
 import { creditFor } from '../domain/grading';
+import { PROFICIENT_SCORE } from '../domain/mastery';
 import { introduce, schedule, type ReviewSchedule } from '../domain/srs';
 
 export const STATE_VERSION = 1;
+/**
+ * How many attempts are kept before the oldest are dropped. Mastery is computed from attempts, so
+ * dropping is done by `compactAttempts`, which keeps the evidence mastery still needs.
+ */
 export const MAX_ATTEMPTS_KEPT = 2000;
+/** Attempts newest of all keep their free-text response; older ones are trimmed to save space. */
+export const RESPONSES_KEPT_FOR = 100;
+export const DEFAULT_DAILY_REVIEW_LIMIT = 30;
+/** The choices offered for the daily review limit; 0 means no limit. */
+export const REVIEW_LIMIT_CHOICES = [10, 20, 30, 50, 100, 0] as const;
 export const MAX_RESPONSE_CHARS = 4000;
 export const MAX_NOTES_CHARS = 20000;
 export const MAX_INTERVIEWS_KEPT = 30;
@@ -127,6 +137,11 @@ const MockInterviewSchema = z.object({
   attempts: z.array(InterviewAttemptSchema).default([]),
 });
 
+const SettingsSchema = z.object({
+  /** Reviews per day before the rest wait for tomorrow; 0 = no limit. */
+  dailyReviewLimit: z.number().int().min(0).max(1000).default(DEFAULT_DAILY_REVIEW_LIMIT),
+});
+
 export const ProgressStateSchema = z.object({
   version: z.literal(STATE_VERSION),
   lastLessonId: z.string().optional(),
@@ -138,6 +153,8 @@ export const ProgressStateSchema = z.object({
   placements: z.record(z.string(), PlacementResultSchema).default({}),
   // Also added after version 1 shipped, the same way. Oldest first.
   interviews: z.array(MockInterviewSchema).default([]),
+  // Added after version 1 shipped, the same way.
+  settings: SettingsSchema.default({ dailyReviewLimit: DEFAULT_DAILY_REVIEW_LIMIT }),
 });
 
 export type Attempt = z.infer<typeof AttemptSchema>;
@@ -146,6 +163,7 @@ export type LessonState = z.infer<typeof LessonStateSchema>;
 export type ReviewEntry = z.infer<typeof ReviewEntrySchema>;
 export type PlacementResult = z.infer<typeof PlacementResultSchema>;
 export type ProgressState = z.infer<typeof ProgressStateSchema>;
+export type Settings = z.infer<typeof SettingsSchema>;
 export type MockInterview = z.infer<typeof MockInterviewSchema>;
 export type InterviewAttempt = z.infer<typeof InterviewAttemptSchema>;
 export type InterviewRoundAttempt = z.infer<typeof InterviewRoundAttemptSchema>;
@@ -162,6 +180,7 @@ export const emptyState = (): ProgressState => ({
   attempts: [],
   placements: {},
   interviews: [],
+  settings: { dailyReviewLimit: DEFAULT_DAILY_REVIEW_LIMIT },
 });
 
 const emptyLesson = (): LessonState => ({ bookmarked: false, notes: '' });
@@ -258,6 +277,11 @@ export function markUnread(state: ProgressState, lessonId: string): ProgressStat
   return withLesson(state, lessonId, { readAt: undefined, completedAt: undefined });
 }
 
+export function setDailyReviewLimit(state: ProgressState, limit: number): ProgressState {
+  const valid = Number.isInteger(limit) && limit >= 0 && limit <= 1000 ? limit : DEFAULT_DAILY_REVIEW_LIMIT;
+  return { ...state, settings: { ...state.settings, dailyReviewLimit: valid } };
+}
+
 export function toggleBookmark(state: ProgressState, lessonId: string): ProgressState {
   return withLesson(state, lessonId, { bookmarked: !lessonOf(state, lessonId).bookmarked });
 }
@@ -299,6 +323,41 @@ export interface AttemptInput {
   response?: string;
 }
 
+/**
+ * Keeps the attempt log within `max` without changing what mastery says. Mastery reads, per item,
+ * the earliest first try (when evidence began), the latest first try (current ability) and the latest
+ * good review or practice answer (retention), so those are never dropped; the rest are dropped
+ * oldest first. Only the newest attempts keep their free-text response.
+ */
+export function compactAttempts(attempts: readonly Attempt[], max = MAX_ATTEMPTS_KEPT): Attempt[] {
+  const stripOld = (list: Attempt[]): Attempt[] =>
+    list.map((attempt, position) => {
+      if (position >= list.length - RESPONSES_KEPT_FOR || attempt.response === undefined) return attempt;
+      const { response: _response, ...rest } = attempt;
+      return rest;
+    });
+  if (attempts.length <= max) return [...attempts];
+
+  const earliest = new Map<string, number>();
+  const latest = new Map<string, number>();
+  const retention = new Map<string, number>();
+  attempts.forEach((attempt, i) => {
+    if (!attempt.firstTry) return;
+    const key = itemKey(attempt.lessonId, attempt.itemId);
+    const first = earliest.get(key);
+    if (first === undefined || attempt.at < attempts[first]!.at) earliest.set(key, i);
+    const last = latest.get(key);
+    if (last === undefined || attempt.at >= attempts[last]!.at) latest.set(key, i);
+    if (attempt.mode !== 'lesson' && attempt.credit >= PROFICIENT_SCORE) {
+      const kept = retention.get(key);
+      if (kept === undefined || attempt.at >= attempts[kept]!.at) retention.set(key, i);
+    }
+  });
+  const keep = new Set<number>([...earliest.values(), ...latest.values(), ...retention.values()]);
+  for (let i = attempts.length - 1; i >= 0 && keep.size < max; i -= 1) keep.add(i);
+  return stripOld(attempts.filter((_, i) => keep.has(i)));
+}
+
 export function recordAttempt(state: ProgressState, input: AttemptInput, now: Date): ProgressState {
   const key = itemKey(input.lesson.id, input.itemId);
   const credit = creditFor(input.score, input.hintsUsed);
@@ -320,7 +379,7 @@ export function recordAttempt(state: ProgressState, input: AttemptInput, now: Da
     ...(response === undefined ? {} : { response }),
   };
 
-  let next: ProgressState = { ...state, attempts: [...state.attempts, attempt].slice(-MAX_ATTEMPTS_KEPT) };
+  let next: ProgressState = { ...state, attempts: compactAttempts([...state.attempts, attempt]) };
   const current = exerciseOf(next, key);
   // The "last result" shown to the learner is the last first try - the same evidence the
   // mastery model uses - so an immediate retry after feedback cannot inflate it.

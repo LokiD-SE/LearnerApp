@@ -58,6 +58,21 @@ For each concept (a lesson declares its concepts; every exercise and recall card
 The content validator requires every concept of a published lesson to have at least one application or
 analysis exercise, so the practical condition can always be met.
 
+**Multiple choice is not enough for the practical condition.** Choosing from options can be done by
+elimination or luck, so where a concept has an application/analysis item that is _not_ multiple choice (a
+coding, debugging, ordering, short-answer, test-design or interview item), only such an item counts as the
+practical success Proficient requires. A multiple-choice answer still counts toward the score and coverage. A
+concept whose only application/analysis items are multiple choice (62 of 627 at the time of writing) can still
+reach Proficient through them; adding a non-choice practical item to those concepts is the way to tighten them.
+Code: `conceptMastery` in `src/domain/mastery.ts` (`ConceptItem.choice`).
+
+**Option order is shuffled.** Multiple-choice options are shown in a seeded random order that is stable while a
+question is open and changes with each attempt and each retry (`shuffledOptions` in `ExerciseCard.tsx`). The
+content lists the correct option first, so showing options in source order would let "always pick the first
+one" score about 97%; `tests/unit/mcq-shuffle.test.ts` simulates that strategy over the whole bank and expects
+a chance-level score. Placement questions are shuffled the same way, which matters because testing out of a
+lesson needs every question correct.
+
 **Lessons** are _in progress_ once opened, _completed_ once marked as read with every required exercise
 attempted (any score), and _mastered_ when completed and every concept is mastered. Completion means "worked
 through"; mastery means "demonstrated and retained".
@@ -77,6 +92,15 @@ Leitner-style boxes, per item:
 Recall cards enter the queue when a lesson is marked as read (first due the next day). Exercises enter when
 first attempted. Due items are **interleaved**: consecutive items come from different concepts where possible,
 so similar ideas have to be told apart.
+
+**Daily review limit.** A review session holds at most the learner's daily limit (default **30**; choices 10,
+20, 30, 50, 100 or no limit, stored in the progress `settings`). The limit counts items first-tried in a review
+session today (local day). Items over the limit are not dropped: they stay due and come back the next day. Within
+the limit the order is **forgotten items first** (back in box 1 after a lapse), then the longest overdue; the
+chosen items are then interleaved. When the limit is reached the learner may stop or carry on (30 more at a
+time), and a seven-day forecast shows how many items fall due each day. A missed week therefore becomes a series
+of ordinary sessions, not one very large queue. Code: `reviewPlan`, `prioritiseDue`, `dueForecast` in
+`src/store/selectors.ts`.
 
 ## 6. Placement (testing out)
 
@@ -143,7 +167,19 @@ updates in `src/store/state.ts`):
   conditions differ from study (a timer, mixed topics, bank questions that belong to no lesson), and counting
   lesson exercises answered in interviews would let the same answer count twice.
 
-## 9. Known simplifications (candidates to revisit)
+## 9. Evidence storage
+
+Mastery is computed from the log of **attempts**, so the log must not lose what mastery needs. Up to 2,000
+attempts are kept as they are. Beyond that, `compactAttempts` (`src/store/state.ts`) drops the oldest attempts
+but never the ones mastery reads: for each item, its earliest first try (when evidence began), its latest first
+try (current ability) and its latest good review or practice answer (retention). The newest 100 attempts keep their
+free-text responses; older ones are trimmed to save space. A test shows mastery is identical before and after
+compaction, and that simply keeping the newest 2,000 would have lost it.
+
+Progress from two devices is combined by `mergeProgress` (`src/sync/merge.ts`), which takes the union of attempts
+(identified by item, time and mode), so merging merges the evidence.
+
+## 10. Known simplifications (candidates to revisit)
 
 - Box intervals are fixed. An SM-2/FSRS-style per-item ease factor would adapt better, but needs more data.
 - Self-assessment trusts the learner. The rubric makes it concrete; honesty still matters.

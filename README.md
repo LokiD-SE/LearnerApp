@@ -10,7 +10,8 @@ spaced repetition and a mastery model that weighs practical work over multiple c
 
 - **Static, installable and offline.** All content is bundled into the build; there is no server, account or
   paid API. Progress is stored in your browser. Install it on a phone or desktop like an app; after the first
-  visit every lesson, diagram and exercise works without a network.
+  visit every lesson, diagram and exercise works without a network. Optional, free sync between devices uses
+  your own GitHub gist, encrypted in the browser (see [Sync](#sync-across-devices-optional)).
 - **Skip what you already know.** A placement test per learning path (and "Test out" on each lesson) marks
   lessons you can already show you know as _tested out_; their recall cards still come back for review.
 - **Practice that adapts.** A wrong answer points back to the sections that teach the concept and a similar
@@ -158,6 +159,22 @@ browser's storage, separate from the app's files.
 The practice shop (`shop/`) is not saved for offline use. It is an automation target, so its requests always
 go to the network, where your tests can see and mock them.
 
+## Sync across devices (optional)
+
+Progress lives in one browser. To keep a laptop and a phone in step without any server or cost, open
+**Progress > Sync across devices** and connect a GitHub token. Your progress is compressed and encrypted in the
+browser with a passphrase that only you know, then saved as one file in a secret gist in your own account; the
+page talks only to `api.github.com`, and only when you press **Sync now**.
+
+1. Create a _fine-grained personal access token_ at <https://github.com/settings/personal-access-tokens/new>.
+   Under **Account permissions** set **Gists** to **Read and write**; grant nothing else and set an expiry.
+2. Paste it on the Progress page, choose a passphrase (8+ characters; it cannot be recovered), press **Sync now**.
+3. On your other device, use the same profile, a token and the _same_ passphrase.
+
+Syncing merges both copies, so evidence from both devices is kept. Something you delete on one device (such as
+marking a lesson unread) can come back after a sync. The token is stored in that browser only: revoke it on GitHub
+if a device is lost. Code: `src/sync/`; the design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
 ## Scripts
 
 | Command                     | What it does                                                                             |
@@ -200,6 +217,7 @@ src/domain/               grading, spaced repetition, mastery model (pure functi
 src/store/                progress state, persistence, derived views, Preact context
 src/ui/                   router, Markdown and diagram rendering, components, pages, styles
 src/pwa/                  offline install: service worker template, build helpers, registration
+src/sync/                 optional sync: encryption, merge, GitHub gist client, sync engine
 public/                   web app manifest and icons (scripts/make-icons.mjs renders the icons)
 tests/unit/               Vitest: domain, state, storage, content, search, router, components
 tests/e2e/                Playwright: the learning journey end to end
@@ -236,10 +254,11 @@ Interview questions go in `content/interviews/questions/*.yaml` and company prof
 
 ## Known limitations
 
-- **67 complete lessons.** New lessons are added as planned entries on the map first.
+- **New lessons are added as planned entries on the map first**, then written to the lesson template.
 - **Free-text answers are self-assessed** against a model answer and rubric. They are not auto-graded, and
   the mastery model gives them slightly less weight (see [docs/MASTERY_MODEL.md](docs/MASTERY_MODEL.md)).
-- **Progress is per browser.** Use export/import to move it; there is no sync.
+- **Progress is per browser** unless you turn on the optional sync (your own GitHub gist, encrypted); export and
+  import also work. There is no LearnerApp server.
 - **Code runs on your computer, not in the browser.** Coding exercises name a practice project and a test
   command; the app links to the files and you self-assess against the rubric.
 - **Interview profiles come from public reports** (checked 2026-10-12, sources listed with each). Real loops

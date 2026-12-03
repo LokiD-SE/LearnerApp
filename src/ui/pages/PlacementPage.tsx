@@ -33,7 +33,9 @@ export function PlacementPage({
   kind: 'path' | 'lesson';
   id: string;
 }) {
-  const { state, update } = useProgress();
+  const { state, update, now: clock } = useProgress();
+  // A new test starts with a new option order; a fixed test clock keeps tests deterministic.
+  const [testSalt] = useState(() => String(clock().getTime()));
   const [phase, setPhase] = useState<'intro' | 'questions' | 'results'>('intro');
   const [answers, setAnswers] = useState<Answer[]>([]);
   const questionHeading = useRef<HTMLHeadingElement>(null);
@@ -175,6 +177,7 @@ export function PlacementPage({
             <McqBody
               exercise={question}
               idPrefix={idPrefix}
+              seed={`${idPrefix}@${testSalt}`}
               locked={false}
               submitLabel="Save and continue"
               onSubmit={onSubmit}

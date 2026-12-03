@@ -28,6 +28,12 @@ export const MASTERY_LABEL: Record<MasteryLevel, string> = {
 export interface ConceptItem {
   key: string;
   skill: Skill;
+  /**
+   * True for a multiple-choice question. Choosing from options can be done by elimination or luck, so
+   * where a concept has a practical item that is not multiple choice, only that kind of item counts
+   * as the practical success Proficient requires.
+   */
+  choice?: boolean;
 }
 
 export interface Evidence {
@@ -48,7 +54,10 @@ export interface ConceptMastery {
   score: number;
   /** share of the concept's item weight with any evidence, 0..1 */
   coverage: number;
-  /** true when an application/analysis item scored >= PROFICIENT_SCORE (or the concept has none) */
+  /**
+   * true when an application/analysis item scored >= PROFICIENT_SCORE (or the concept has none); a
+   * multiple-choice item counts only if the concept has no practical item of another kind
+   */
   practical: boolean;
   /** true after a good review at least RETENTION_GAP_MS after the first evidence */
   retained: boolean;
@@ -79,9 +88,16 @@ export function conceptMastery(items: readonly ConceptItem[], evidence: readonly
   const coverage = totalWeight === 0 ? 0 : Math.round((coveredWeight / totalWeight) * 1000) / 1000;
 
   const hasPracticalItems = items.some((item) => isPractical(item.skill));
+  // A concept whose only practical items are multiple choice can still be proficient through them;
+  // otherwise a practical success must come from an item that is not multiple choice.
+  const requiresNonChoice = items.some((item) => isPractical(item.skill) && !item.choice);
+  const choiceKeys = new Set(items.filter((item) => item.choice).map((item) => item.key));
   const practical =
     !hasPracticalItems ||
-    [...latest.values()].some((e) => isPractical(e.skill) && e.credit >= PROFICIENT_SCORE);
+    [...latest.values()].some(
+      (e) =>
+        isPractical(e.skill) && e.credit >= PROFICIENT_SCORE && !(requiresNonChoice && choiceKeys.has(e.key)),
+    );
 
   const firstAt = firstTries.length ? Math.min(...firstTries.map((e) => Date.parse(e.at))) : NaN;
   const retained = firstTries.some(
