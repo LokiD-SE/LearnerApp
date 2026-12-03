@@ -1,0 +1,1814 @@
+id: playwright-ci-and-reporting
+title: "Playwright in CI: reporters, artifacts and merged reports"
+subject: playwright
+module: playwright-at-scale
+level: advanced
+estimatedMinutes: 150
+status: published
+summary: Run Playwright on a CI server you cannot watch - a GitHub Actions workflow, the CI policy (forbidOnly, retries, workers, timeouts), reporters (list, dot, html, json, junit, blob, github, custom), trace and artifact evidence, sharding with blob reports and merge-reports, and what actually fails a build.
+tags: [playwright, ci, github actions, reporters, html report, json reporter, junit, blob report, merge-reports, sharding, trace, artifacts, forbidOnly, retries, flaky tests, exit codes, quarantine, payments, interview]
+
+environment: |
+  - **Tool and machine:** Playwright Test **1.64.0** (pinned in `practice/playwright`), Node **v24.21.0**, Linux. Every
+    command output in this lesson was printed by the commands shown, on **2 December 2026**. The demo suite
+    (`support/ci-demo.spec.ts`) uses no browser, so there is no Chrome version to report (Google Chrome 158.0.8127.36
+    is installed on this machine and the practice project's own tests use it). Timings are **this machine, one
+    run**: they change from run to run, and only the pass/fail pattern is meant to be stable.
+  - **Not run here, labelled "from the docs, not run here":** everything that needs GitHub Actions, a GitHub-hosted
+    runner, Docker or the Playwright container image, artifact upload and download, `actions/*` steps. The workflows
+    in this lesson are either quoted from the documentation or written for this lesson and checked only by the text
+    checker of the third coding exercise. No workflow here has run on GitHub.
+  - **The docs are ahead of the pinned version.** On 2 December 2026 the Playwright documentation lists a `failures`
+    reporter and an `onlyFailures` option, and Docker tags such as `v1.64.1-noble`. On the installed 1.64.0,
+    `--reporter=failures` fails with `Cannot find module 'failures'`, and the installed package has no trace of
+    `onlyFailures`. This lesson uses only what ran on 1.64.0. Check your own version before copying from the docs.
+  - **Observed, not documented:** the exit codes in the exit-code run (the docs say "exit with an error"; the
+    numbers are from this machine), that `merge-reports` exits with 0 even when the merged run contains a failure, the
+    blob report file names (`report-1.zip`), and the `PLAYWRIGHT_JUNIT_INCLUDE_RETRIES` setting (it is in the installed
+    package and works, but the reporters page does not list it in its option table).
+  - **Fictional:** SandPay, its tickets (`PAY-1234`), its test names and amounts. No real card data.
+  - **Sources (all read on 2 December 2026):**
+    - [Playwright - Continuous Integration](https://playwright.dev/docs/ci) - the GitHub Actions workflow, workers,
+      global timeout, containers, `--with-deps`, caching browsers
+    - [Playwright - Reporters](https://playwright.dev/docs/test-reporters) - built-in reporters, `PLAYWRIGHT_*`
+      settings, blob reporter, custom reporters
+    - [Playwright - Sharding](https://playwright.dev/docs/test-sharding) - `--shard`, `fullyParallel`, blob reports,
+      `merge-reports`, the sharded GitHub Actions workflow
+    - [Playwright - Retries](https://playwright.dev/docs/test-retries) - passed, flaky and failed
+    - [Playwright - Parallelism](https://playwright.dev/docs/test-parallel) - workers
+    - [TestConfig](https://playwright.dev/docs/api/class-testconfig) - `forbidOnly`, `failOnFlakyTests`, `retries`,
+      `workers`, `globalTimeout`, `maxFailures`, `reporter`
+    - [TestOptions](https://playwright.dev/docs/api/class-testoptions) - `trace`, `screenshot` and `video` modes
+    - [Reporter API](https://playwright.dev/docs/api/class-reporter) - event order, `onEnd` may change the status
+    - [Command line](https://playwright.dev/docs/test-cli) - `--shard`, `--trace`, `--fail-on-flaky-tests`,
+      `--pass-with-no-tests`, `merge-reports`, `show-report`
+    - [Docker](https://playwright.dev/docs/docker) - the image, `--ipc=host`, pinning the tag
+    - [GitHub Docs - Secure use reference](https://docs.github.com/en/actions/reference/security/secure-use) -
+      pinning actions to a commit SHA, secrets and masking
+    - [GitHub Docs - Expressions](https://docs.github.com/en/actions/reference/workflows-and-actions/expressions) -
+      `cancelled()`, `always()`
+    - [GitHub Docs - Workflow syntax](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax)
+      - `needs`, `strategy.fail-fast`, `container`
+    - [GitHub Docs - Variables](https://docs.github.com/en/actions/reference/workflows-and-actions/variables) - the
+      `CI` variable is always `true` on Actions
+    - [actions/upload-artifact README](https://github.com/actions/upload-artifact) - `retention-days` (1 to 90,
+      default 90 days) and `if-no-files-found`
+
+prerequisites:
+  - playwright-network-and-api
+  - playwright-parallelism-sharding-and-flakiness
+  - ci-cd-for-web-apps
+
+concepts:
+  - id: pw-ci-run-policy
+    name: The CI run policy and the workflow
+    summary: On CI nobody can watch, so the config reads the CI variable to forbid test.only, allow a retry, limit workers and set a global timeout; the workflow installs browsers, runs the right subset and keeps its evidence.
+  - id: pw-ci-reporters-and-evidence
+    name: Reporters and evidence
+    summary: Reporters turn one run into the artefacts different readers need (a terminal line, HTML, JSON, JUnit, a blob), and the trace, screenshot and video policy decides which failed attempts leave evidence.
+  - id: pw-ci-sharding-and-merge
+    name: Sharding and merged reports
+    summary: --shard splits a run across matrix jobs, each writes a blob report, and merge-reports in a final job rebuilds one report - while the build verdict still comes from the shard jobs' exit codes.
+
+objectives:
+  - Write a Playwright config whose CI behaviour (forbidOnly, retries, workers, reporter, trace) is explicit, and explain what each setting does and does not change.
+  - Review a GitHub Actions workflow for a Playwright suite - pinned actions, browser dependencies, artifact upload that survives failures, retention, secrets - and fix what is wrong.
+  - Choose reporters and a trace policy for a payments suite, write a custom reporter, and read a JSON report to list flaky and slow tests.
+  - Split a suite into shards, produce blob reports, merge them, and say which job's exit code decides the build.
+  - Decide what runs on a pull request and what runs nightly, and quarantine a flaky test with a ticket and an expiry date instead of retrying it silently.
+  - Predict the exit code of a Playwright run for passed, failed, flaky, skipped, empty and test.only situations, and say how to change that.
+
+sections:
+  - id: intuition
+    kind: intuition
+    concepts: [pw-ci-run-policy, pw-ci-reporters-and-evidence]
+    title: The idea in plain language
+    body: |
+      On your laptop a failing test is a conversation: you watch the browser, re-run it, open the inspector. On a CI
+      server at 01:00 nobody is watching. The machine can only do two things for you: **give a verdict** (a green or
+      red build, which is a process exit code) and **leave evidence** (reports, traces, screenshots) that you read
+      the next morning.
+
+      Think of the black-box recorder on an aircraft. It does not stop the crash. It records enough that the
+      investigators can explain it afterwards, and the verdict ("incident or not") is separate from the recording.
+      A CI setup for Playwright has the same two halves, and most trouble comes from mixing them up:
+
+      - a build that is **red** but left no report, so the failure cannot be explained;
+      - a build that is **green** because a retry quietly hid a failure that a customer will meet;
+      - a report that looks complete but was built from only one of four shards.
+
+      This lesson is about making both halves deliberate: what decides the verdict, and what gets recorded and kept.
+
+  - id: what
+    kind: what
+    concepts: [pw-ci-run-policy, pw-ci-reporters-and-evidence, pw-ci-sharding-and-merge]
+    title: What the pieces are
+    body: |
+      **The `CI` variable.** GitHub Actions sets `CI` to `true` on every run ([GitHub Docs - Variables](https://docs.github.com/en/actions/reference/workflows-and-actions/variables):
+      "Always set to true"). Playwright itself uses it for one thing: the default reporter is `list` locally and
+      `dot` when `CI` is set ([TestConfig - reporter](https://playwright.dev/docs/api/class-testconfig#test-config-reporter)).
+      Everything else you may have seen "change on CI" changes only because **your config reads `process.env.CI`**:
+
+      | Setting | What it does (from the docs) | Typical CI value |
+      |---|---|---|
+      | `forbidOnly` | "Whether to exit with an error if any tests or groups are marked as test.only()" | `!!process.env.CI` |
+      | `retries` | maximum retry attempts for a failed test; "By default failing tests are not retried" | `process.env.CI ? 1 : 0` - a team decision |
+      | `workers` | concurrent worker processes; default is half of the logical CPU cores | `process.env.CI ? 1 : undefined` - the docs "recommend setting workers to 1 in CI environments to prioritize stability and reproducibility" |
+      | `globalTimeout` | maximum time for the whole run; zero (the default) means no limit | e.g. one hour - the docs say a run without it "is killed by the runner mid-run and does not produce the test report" |
+      | `failOnFlakyTests` (v1.52) / `--fail-on-flaky-tests` | "exit with an error if any tests are marked as flaky" | optional - see the exit-code run |
+      | `maxFailures` | stop the whole run after N failures | optional, saves minutes on a broken build |
+
+      **Outcomes.** With retries on, a test is **passed** (first attempt), **flaky** (failed, then passed on a
+      retry) or **failed** (failed every attempt) ([Retries](https://playwright.dev/docs/test-retries)).
+
+      **Reporters** are plugins that receive run events and produce output. Built in on 1.64.0 (all run in this
+      lesson unless noted): `list`, `line`, `dot`, `html`, `json`, `junit`, `blob`, `github` (ran it; it printed
+      a `::notice` line), plus custom reporter files. They can be combined (`--reporter=list,json`).
+
+      **Evidence options** in `use`: `trace`, `screenshot`, `video`, each with a mode that depends on the attempt
+      number - `'on-first-retry'`, `'retain-on-failure'` and so on.
+
+      **Sharding.** `--shard=2/4` runs the second quarter of the tests. **Blob** is a reporter whose output is
+      meant to be merged later; `npx playwright merge-reports` reads a folder of blob zips and produces any other
+      report from them.
+
+      **Exit code.** The process exit code of `npx playwright test` is what a CI runner turns into a red or green
+      job. Nothing else decides it - not a report, not a badge.
+
+  - id: why
+    kind: why
+    concepts: [pw-ci-run-policy, pw-ci-reporters-and-evidence]
+    title: Why this matters for a payments product
+    body: |
+      - **A hung run produces no report.** A checkout suite that quietly grows past the runner's time limit gets
+        killed mid-run, with nothing to read. `globalTimeout` makes Playwright stop itself so the reporters still
+        write their files.
+      - **A forgotten `test.only` is a green build that tested one test.** Locally Playwright runs just that test;
+        without `forbidOnly` the build is green while the refund tests never ran.
+      - **Retries can hide a double charge.** A test that fails once and passes on retry is "flaky" and the build
+        is green. Sometimes the first failure is a real race (two clicks, two orders). A retry policy without
+        someone reading the flaky list converts a signal into noise.
+      - **Evidence is what makes a CI failure actionable.** "Checkout failed at 01:12" is nothing; a trace that
+        shows the Pay button was clicked while the processing overlay was still up is a fix.
+      - **Speed decides whether people run the suite.** A forty-minute suite on every pull request gets skipped
+        or bypassed. Splitting into a PR smoke run and a nightly full run, and sharding the long one, keeps both
+        feedback loops short ([CI quality gates](#/lesson/ci-quality-gates)).
+      - **Secrets and third-party actions are part of the attack surface.** A workflow that echoes a sandbox API key
+        or uses an unpinned action gives an attacker a way in ([CI/CD for web apps](#/lesson/ci-cd-for-web-apps)
+        covers the hardening in depth).
+
+  - id: internals
+    kind: internals
+    concepts: [pw-ci-run-policy, pw-ci-reporters-and-evidence, pw-ci-sharding-and-merge]
+    title: How a run becomes a verdict, a report and a set of artefacts
+    body: |
+      **Workers and retries (from the docs).** Tests run in worker processes. "Should any test fail, Playwright
+      Test will discard the entire worker process along with the browser and will start a new one." With retries,
+      "second worker process will start by retrying the failed test". This is why a retried test starts from a
+      clean browser - and why a flaky test that depends on leftover state in the first attempt will look flaky only
+      under some orderings.
+
+      **Reporter events (from the [Reporter API](https://playwright.dev/docs/api/class-reporter)).** The runner
+      calls `onBegin` once with the root suite, `onTestBegin`/`onTestEnd` for each **attempt**, `onEnd` once at the
+      end, and `onExit` just before the process exits. Two details matter for CI:
+
+      1. `onTestEnd` fires once per attempt. A test with one retry produces two `onTestEnd` calls. To report a
+         test's **final** outcome, ask the `TestCase` (`test.outcome()` returns `'expected'`, `'unexpected'`,
+         `'flaky'` or `'skipped'`; `test.results` has one entry per attempt).
+      2. "Reporter is allowed to override the status and hence affect the exit code of the test runner" - `onEnd`
+         may return `{ status: 'failed' }`. And "Playwright will swallow any errors thrown in your custom reporter
+         methods", so a reporter that crashes cannot, by itself, fail the build.
+
+      **What each attempt leaves behind.** The `trace` mode is evaluated per attempt: the first run of a test is
+      the "first run", and retries are "retries" ([TestOptions - trace](https://playwright.dev/docs/api/class-testoptions#test-options-trace)).
+      `'on-first-retry'` records the **first retry**; `'retain-on-failure'` records every run and keeps the trace
+      of every attempt that **failed**, "even when a later retry passes". The trace run later in this lesson shows
+      the difference on real files: for a flaky test, `on-first-retry` keeps the trace of the *passing* retry, and
+      `retain-on-failure` keeps the trace of the *failing* first attempt - the one you need.
+
+      **Sharding.** `--shard=x/y` runs the x-th of y slices. With `fullyParallel: true` the unit is the single test;
+      without it, the unit is the test file, so uneven files give uneven shards ([Sharding](https://playwright.dev/docs/test-sharding)).
+      Statically skipped tests (`test.skip()`, `test.fixme()`) are not counted when balancing. Each shard is an
+      independent `playwright test` process with its **own exit code**.
+
+      **Blob reports and merging.** A blob report has "all the details about the test run", including attachments
+      such as traces. `merge-reports` reads every blob zip in a folder and replays the events into the reporters
+      you choose, so you can build HTML from four machines' blobs. Projects from different shards stay separate
+      `TestProject` objects - a custom reporter sees "Desktop Chrome" four times if it was sharded four ways.
+
+      **Where the verdict comes from.** The verdict is the exit codes of the jobs that **ran the tests** - each
+      shard. The merge job only builds a report. In this lesson's run, `merge-reports` exited with 0 although the
+      merged run contained a failed test (observed on 1.64.0, not documented). If your pipeline's red/green came
+      from the merge job, a broken suite would be green.
+
+  - id: visual
+    kind: visual
+    concepts: [pw-ci-run-policy, pw-ci-sharding-and-merge]
+    title: "Diagrams: the nightly pipeline, and a retry"
+    body: |
+      ```mermaid
+      flowchart LR
+          PR["Pull request"] --> S["Smoke job: --grep @smoke, quarantine excluded"]
+          N["Nightly schedule"] --> A1["Shard 1/2: --reporter=blob"]
+          N --> A2["Shard 2/2: --reporter=blob"]
+          A1 -->|"upload blob-report-1 (if !cancelled)"| M["Merge job: needs the shards, runs even when they fail"]
+          A2 -->|"upload blob-report-2"| M
+          M -->|"merge-reports --reporter html"| H["HTML report artefact, 14 days"]
+          A1 -->|"exit code"| V{"Build verdict"}
+          A2 -->|"exit code"| V
+      ```
+
+      Two paths leave each shard: the **blob** goes on to the merge job (the evidence) and the **exit code** decides
+      the verdict. The merge job is a convenience for readers; it is not the gate.
+
+      ```mermaid
+      stateDiagram-v2
+          [*] --> Attempt1
+          Attempt1 --> Passed: passes
+          Attempt1 --> Retry1: fails and a retry is left
+          Attempt1 --> Failed: fails and no retry is left
+          Retry1 --> Flaky: passes
+          Retry1 --> Failed: fails and no retry is left
+      ```
+
+      "Flaky" is a status of a **test**, not of an attempt: the build is green unless you ask for
+      `--fail-on-flaky-tests`, which is why someone has to read the flaky list.
+
+  - id: when
+    kind: when
+    concepts: [pw-ci-run-policy, pw-ci-reporters-and-evidence, pw-ci-sharding-and-merge]
+    title: Choosing - what runs where, which reporter, which evidence
+    body: |
+      | Question | Choose | Why |
+      |---|---|---|
+      | A pull request must get an answer in minutes | a **smoke** subset (`--grep @smoke`), no quarantined tests, one retry at most | fast feedback; a flaky or slow test must not block unrelated work |
+      | A release candidate or the night before | the **full run**, sharded, quarantine lane reported separately | breadth over speed; time is cheap at night |
+      | The suite takes longer than your feedback budget | **shards** (more machines), not more workers on a small runner | the docs: "For wider parallelization, consider sharding"; their CircleCI section warns that more workers than cores "will cause unnecessary timeouts and failures" |
+      | People read the terminal | `list` locally, `dot` (default) or `line` on CI | `dot` keeps CI logs short |
+      | People read a report | `html` (or `blob` then merged `html` when sharded), uploaded as an artefact | self-contained, opens traces |
+      | A dashboard or another tool consumes results | `json` or `junit` to a file | machine-readable; see the flaky caveat in the reporter run |
+      | You want annotations on a GitHub pull request | `github` | but the docs advise against it "if running your tests with a matrix strategy" - the failures multiply |
+      | You need a company-specific summary or a ticket check | a **custom reporter** | the Reporter interface is small |
+      | Retries are on | `trace: 'retain-on-failure'` (or on-first-retry if you accept missing the first failure) | decide on purpose which attempt you want evidence for |
+      | You run in a clean container | the Playwright image **pinned to your Playwright version**, or `install --with-deps` | the image has browsers and system dependencies, the package is separate |
+
+      When **not** to retry: a payment test that creates real side effects (an order, a charge in a sandbox that
+      is not idempotent). A retry is a second attempt that can double the side effect. Make those tests
+      deterministic, or quarantine them; do not hide them.
+
+  - id: code
+    kind: code
+    concepts: [pw-ci-run-policy, pw-ci-reporters-and-evidence, pw-ci-sharding-and-merge]
+    title: "Code: the config, the workflows and the commands"
+    collapsed: true
+    body: |
+      **1. The demo suite's config** (`support/ci-demo.config.ts` in the practice project; this is the file the real
+      runs below use). The CI policy is three lines that read `process.env.CI`.
+
+      ```ts
+      import { defineConfig } from '@playwright/test';
+
+      const ci = Boolean(process.env.CI);
+
+      export default defineConfig({
+        testDir: '.',
+        testMatch: 'ci-demo.spec.ts',
+        projects: [{ name: 'demo' }],
+        fullyParallel: true,
+        forbidOnly: ci,
+        retries: ci ? 1 : 0,
+        workers: ci ? 1 : 2,
+        use: { trace: 'on-first-retry' },
+      });
+      ```
+
+      **2. The workflow from the Playwright docs - from the docs, not run here**
+      ([Continuous Integration](https://playwright.dev/docs/ci#on-pushpull_request), as documented on 2 December 2026):
+
+      ```yaml
+      name: Playwright Tests
+      on:
+        push:
+          branches: [ main, master ]
+        pull_request:
+          branches: [ main, master ]
+      jobs:
+        test:
+          runs-on: ubuntu-latest
+          steps:
+          - uses: actions/checkout@v6
+          - uses: actions/setup-node@v6
+            with:
+              node-version: lts/*
+          - name: Install dependencies
+            run: npm ci
+          - name: Install Playwright Browsers
+            run: npx playwright install --with-deps
+          - name: Run Playwright tests
+            run: npx playwright test
+          - uses: actions/upload-artifact@v5
+            if: ${{ !cancelled() }}
+            with:
+              name: playwright-report
+              path: playwright-report/
+              retention-days: 30
+      ```
+
+      **3. The container variant - from the docs, not run here** (the same page). The job runs inside the
+      Playwright image, so no `install --with-deps` step is needed. The docs show tag `v1.64.1-noble`; use the tag
+      that matches the Playwright version in your lockfile (the docs: "If the Playwright version in your Docker
+      image does not match the version in your project/tests, Playwright will be unable to locate browser
+      executables").
+
+      ```yaml
+      jobs:
+        playwright:
+          name: 'Playwright Tests'
+          runs-on: ubuntu-latest
+          container:
+            image: mcr.microsoft.com/playwright:v1.64.1-noble
+            options: --user 1001
+          steps:
+            - uses: actions/checkout@v6
+            - uses: actions/setup-node@v6
+              with:
+                node-version: lts/*
+            - name: Install dependencies
+              run: npm ci
+            - name: Run your tests
+              run: npx playwright test
+      ```
+
+      **4. The sharded workflow with merged reports - from the docs, not run here**
+      ([Sharding](https://playwright.dev/docs/test-sharding#github-actions-example)). It needs
+      `reporter: process.env.CI ? 'blob' : 'html'` in the config.
+
+      ```yaml
+      jobs:
+        playwright-tests:
+          runs-on: ubuntu-latest
+          strategy:
+            fail-fast: false
+            matrix:
+              shardIndex: [1, 2, 3, 4]
+              shardTotal: [4]
+          steps:
+          - uses: actions/checkout@v6
+          - uses: actions/setup-node@v6
+            with:
+              node-version: lts/*
+          - name: Install dependencies
+            run: npm ci
+          - name: Install Playwright browsers
+            run: npx playwright install --with-deps
+          - name: Run Playwright tests
+            run: npx playwright test --shard=${{ matrix.shardIndex }}/${{ matrix.shardTotal }}
+          - name: Upload blob report to GitHub Actions Artifacts
+            if: ${{ !cancelled() }}
+            uses: actions/upload-artifact@v5
+            with:
+              name: blob-report-${{ matrix.shardIndex }}
+              path: blob-report
+              retention-days: 1
+
+        merge-reports:
+          # Merge reports after playwright-tests, even if some shards have failed
+          if: ${{ !cancelled() }}
+          needs: [playwright-tests]
+          runs-on: ubuntu-latest
+          steps:
+          - uses: actions/checkout@v6
+          - uses: actions/setup-node@v6
+            with:
+              node-version: lts/*
+          - name: Install dependencies
+            run: npm ci
+          - name: Download blob reports from GitHub Actions Artifacts
+            uses: actions/download-artifact@v5
+            with:
+              path: all-blob-reports
+              pattern: blob-report-*
+              merge-multiple: true
+          - name: Merge into HTML Report
+            run: npx playwright merge-reports --reporter html ./all-blob-reports
+          - name: Upload HTML report
+            uses: actions/upload-artifact@v5
+            with:
+              name: html-report--attempt-${{ github.run_attempt }}
+              path: playwright-report
+              retention-days: 14
+      ```
+
+      **5. Written for this lesson, not run on GitHub: a payments PR smoke workflow.** The tag `@smoke` marks the
+      few tests that must pass before merge; `@quarantine` marks tests under a ticket. The third coding exercise's
+      checker reads this file in the "Run 5" section.
+
+      ```yaml
+      name: Payments web - PR smoke
+      on:
+        pull_request:
+          branches: [ main ]
+      jobs:
+        smoke:
+          runs-on: ubuntu-latest
+          steps:
+          - uses: actions/checkout@v6
+          - uses: actions/setup-node@v6
+            with:
+              node-version: lts/*
+          - run: npm ci
+          - run: npx playwright install --with-deps chromium
+          - name: Smoke tests (not the quarantined ones)
+            run: npx playwright test --grep @smoke --grep-invert @quarantine
+          - uses: actions/upload-artifact@v5
+            if: ${{ !cancelled() }}
+            with:
+              name: smoke-report
+              path: playwright-report/
+              retention-days: 7
+      ```
+
+      **6. Written for this lesson, not run on GitHub: the nightly run.** It is the sharded pattern with the
+      quarantine lane excluded and a sandbox key passed through `env`, never into the command text.
+
+      ```yaml
+      name: Payments web - nightly full run
+      on:
+        schedule:
+          - cron: '0 1 * * *'
+      jobs:
+        full-run:
+          runs-on: ubuntu-latest
+          strategy:
+            fail-fast: false
+            matrix:
+              shardIndex: [1, 2]
+              shardTotal: [2]
+          steps:
+          - uses: actions/checkout@v6
+          - uses: actions/setup-node@v6
+            with:
+              node-version: lts/*
+          - run: npm ci
+          - run: npx playwright install --with-deps
+          - name: Everything except the quarantine, one shard
+            run: npx playwright test --grep-invert @quarantine --shard=${{ matrix.shardIndex }}/${{ matrix.shardTotal }}
+            env:
+              SANDPAY_API_KEY: ${{ secrets.SANDPAY_SANDBOX_KEY }}
+          - uses: actions/upload-artifact@v5
+            if: ${{ !cancelled() }}
+            with:
+              name: blob-report-${{ matrix.shardIndex }}
+              path: blob-report
+              retention-days: 1
+        report:
+          if: ${{ !cancelled() }}
+          needs: [full-run]
+          runs-on: ubuntu-latest
+          steps:
+          - uses: actions/checkout@v6
+          - uses: actions/setup-node@v6
+            with:
+              node-version: lts/*
+          - run: npm ci
+          - uses: actions/download-artifact@v5
+            with:
+              path: all-blob-reports
+              pattern: blob-report-*
+              merge-multiple: true
+          - run: npx playwright merge-reports --reporter html ./all-blob-reports
+          - uses: actions/upload-artifact@v5
+            with:
+              name: nightly-report-attempt-${{ github.run_attempt }}
+              path: playwright-report
+              retention-days: 14
+      ```
+
+  - id: line-by-line
+    kind: line-by-line
+    concepts: [pw-ci-run-policy, pw-ci-reporters-and-evidence, pw-ci-sharding-and-merge]
+    title: Why the important lines are written that way
+    body: |
+      | Line | Why |
+      |---|---|
+      | `run: npm ci` | installs exactly what the lockfile says; fails if `package.json` and the lockfile disagree - a deterministic install |
+      | `run: npx playwright install --with-deps` | downloads the browsers **and** installs the operating-system packages they need. The docs say caching the browser binaries "is not recommended" because restoring the cache costs about as much as downloading, and the OS dependencies "are not cacheable" anyway |
+      | `if: ${{ !cancelled() }}` on the upload step | by default a step runs only if all earlier steps succeeded, so a failed test run would skip the upload - the one time you need it. GitHub's docs: avoid `always()` ("the workflow may hang until it times out"); the "recommended alternative: `if: ${{ !cancelled() }}`" |
+      | `retention-days: 7` / `30` / `1` | artefacts are kept 90 days by default (1 to 90 allowed). A report is read within days; a blob report is only needed until the merge job has run |
+      | `fail-fast: false` | GitHub's default (`true`) cancels the other matrix jobs when one fails. For shards you want every shard to finish so the merged report is complete |
+      | `name: blob-report-${{ matrix.shardIndex }}` | every shard needs a **different** artefact name or the uploads collide; the merge job's `pattern: blob-report-*` and `merge-multiple: true` collect them into one folder |
+      | `needs: [full-run]` with `if: ${{ !cancelled() }}` | `needs` alone skips the merge job when a shard fails ("If a job fails or is skipped, all jobs that need it are skipped unless the jobs use a conditional expression") - then the failed night has no report |
+      | `name: html-report--attempt-${{ github.run_attempt }}` | a re-run of the workflow starts at attempt 2; without the attempt number the second upload would clash with the first |
+      | `env: SANDPAY_API_KEY: ${{ secrets.SANDPAY_SANDBOX_KEY }}` | the secret reaches the process as an environment variable; it is not pasted into the shell text, where a `set -x` or an `echo` would print it. GitHub: "automatic redaction is not guaranteed" |
+      | `forbidOnly: ci` | turns a forgotten `test.only` into a red build instead of a silently reduced suite |
+      | `workers: ci ? 1 : 2` | a stable, reproducible run on a small runner; scale with shards, not workers |
+      | `--grep-invert @quarantine` | the quarantined test does not decide this build; it runs in its own lane so you keep collecting data |
+
+  - id: steps
+    kind: steps
+    concepts: [pw-ci-run-policy]
+    title: "Put a suite on CI: a checklist"
+    body: |
+      1. **Make the suite pass locally in a clean checkout** - `npm ci`, `npx playwright install`, `npx playwright test`.
+      2. **Write the CI policy in the config**: `forbidOnly`, `retries`, `workers`, `reporter`, `trace`, and a
+         `globalTimeout` comfortably below the job's own limit (the docs: "keep it comfortably above globalTimeout,
+         so that Playwright always stops first" if you also set `timeout-minutes`).
+      3. **Pick how browsers arrive**: `npx playwright install --with-deps` on the runner, or a container image
+         pinned to the Playwright version.
+      4. **Pick what runs when**: smoke on pull requests, everything nightly; tag the tests (`@smoke`,
+         `@quarantine`).
+      5. **Always upload the report**, with `if: ${{ !cancelled() }}` and a `retention-days` you chose.
+      6. **Pin the actions** (a tag at least, a commit SHA for third-party actions) and pass secrets through `env`.
+      7. **When the run gets too long, shard**: matrix with `fail-fast: false`, blob reporter, unique artefact
+         names, a merge job with `needs` and `if: ${{ !cancelled() }}`.
+      8. **Make a flaky test visible**: read the flaky list, and quarantine with a ticket and an expiry date.
+      9. **Test the pipeline itself**: break something on a branch (a failing test, a `test.only`) and confirm the
+         build goes red *and* the report is there.
+
+  - id: run-ci-policy
+    kind: steps
+    concepts: [pw-ci-run-policy]
+    title: "Run 1: the same suite locally and with CI=1"
+    body: |
+      The demo suite has six tests with a known mix: three pass, one fails on its first attempt only (the retry
+      counter controls it, not luck), one always fails (a ledger total off by one minor unit), one is skipped. Run
+      from `practice/playwright`; the output is trimmed with `sed` and `tail` as shown. Playwright
+      1.64.0, Node v24.21.0, 2 December 2026.
+
+      ```bash
+      npx playwright test -c support/ci-demo.config.ts > local.txt; echo "exit=$?"
+      sed -n 1,10p local.txt; tail -7 local.txt
+      ```
+
+      ```text
+      exit=1
+
+      Running 6 tests using 2 workers
+
+        ✓  2 [demo] › support/ci-demo.spec.ts:8:7 › checkout › creates a PENDING order @smoke (33ms)
+        ✘  3 [demo] › support/ci-demo.spec.ts:19:7 › checkout › 3-D Secure challenge completes @quarantine (46ms)
+        ✓  1 [demo] › support/ci-demo.spec.ts:13:7 › checkout › refund of a settled order is accepted @smoke (133ms)
+        ✘  4 [demo] › support/ci-demo.spec.ts:32:7 › settlement › ledger total equals the settlement report (67ms)
+        ✓  5 [demo] › support/ci-demo.spec.ts:28:7 › settlement › lists the settlement batches @smoke (8ms)
+        -  6 [demo] › support/ci-demo.spec.ts:37:7 › settlement › partial capture of a split order
+
+          Error Context: test-results/ci-demo-settlement-ledger-total-equals-the-settlement-report-demo/error-context.md
+
+        2 failed
+          [demo] › support/ci-demo.spec.ts:19:7 › checkout › 3-D Secure challenge completes @quarantine ──
+          [demo] › support/ci-demo.spec.ts:32:7 › settlement › ledger total equals the settlement report ─
+        1 skipped
+        3 passed (1.8s)
+      ```
+
+      Locally: the `list` reporter, two workers, no retries - so the 3-D Secure test is simply **failed**. Now the
+      same command with `CI=1` (the config reads it):
+
+      ```bash
+      CI=1 npx playwright test -c support/ci-demo.config.ts > ci.txt; echo "exit=$?"
+      sed -n 1,4p ci.txt; tail -7 ci.txt
+      find test-results -name trace.zip | sort
+      ```
+
+      ```text
+      exit=1
+
+      Running 6 tests using 1 worker
+      ··×±·×F°
+
+
+        1 failed
+          [demo] › support/ci-demo.spec.ts:32:7 › settlement › ledger total equals the settlement report ─
+        1 flaky
+          [demo] › support/ci-demo.spec.ts:19:7 › checkout › 3-D Secure challenge completes @quarantine ──
+        1 skipped
+        3 passed (3.6s)
+      test-results/ci-demo-checkout-3-D-Secure-challenge-completes-quarantine-demo-retry1/trace.zip
+      test-results/ci-demo-settlement-ledger-total-equals-the-settlement-report-demo-retry1/trace.zip
+      ```
+
+      What changed, line by line: **one worker**, the **dot** reporter (the default on CI), one retry. The dot line
+      is eight characters for six tests - one per *attempt* - and the docs' legend decodes it: `·` passed, `×`
+      failed and will be retried, `±` passed on retry (flaky), `F` failed, `°` skipped. Read it as: two passes;
+      3-D Secure `×` then `±`; the lists test `·`; the ledger test `×` then `F`; the skipped `°`. The same test
+      that was a failure locally is now **flaky**, and the verdict is still red only because of the ledger test.
+
+      **A forgotten `test.only`.** `support/ci-demo-only.spec.ts` contains one `test.only`. With the same config:
+
+      ```bash
+      npx playwright test -c support/ci-demo-only.config.ts --reporter=list | sed -n 1,6p
+      CI=1 npx playwright test -c support/ci-demo-only.config.ts 2>&1 | sed -n 1,3p; echo "exit=${PIPESTATUS[0]}"
+      ```
+
+      ```text
+
+      Running 1 test using 1 worker
+
+        ✓  1 [demo] › support/ci-demo-only.spec.ts:8:6 › checkout total includes the delivery fee (9ms)
+
+        1 passed (856ms)
+
+      Error: item focused with '.only' is not allowed due to the 'forbidOnly' option in 'ci-demo-only.config.ts': "ci-demo-only.spec.ts checkout total includes the delivery fee"
+
+      exit=1
+      ```
+
+      Locally the file has two tests and **one ran**; the other was silently skipped. On CI `forbidOnly` turns that into
+      an error with the file and test name, and exit code 1.
+
+  - id: run-reporters
+    kind: steps
+    concepts: [pw-ci-reporters-and-evidence]
+    title: "Run 2: json, junit and html - and what each one hides"
+    body: |
+      **JSON.** `--reporter=json` prints to stdout unless you give a file. Playwright 1.64.0 honours
+      `PLAYWRIGHT_JSON_OUTPUT_FILE`:
+
+      ```bash
+      PLAYWRIGHT_JSON_OUTPUT_FILE=results.json npx playwright test -c support/ci-demo.config.ts --retries=1 --reporter=json > /dev/null; echo "exit=$?"
+      node -e "const r=require('./results.json'); console.log(r.stats); console.log(r.suites[0].suites[0].specs[2].tests[0].annotations)"
+      ```
+
+      ```text
+      exit=1
+      {
+        startTime: '2026-12-02T09:20:30.837Z',
+        duration: 1977.78...,
+        expected: 3,
+        skipped: 1,
+        unexpected: 1,
+        flaky: 1
+      }
+      [ { type: 'quarantine', description: 'PAY-1234 until 2026-12-16' } ]
+      ```
+
+      (The long fractional part of `duration` is elided here as `...`, in this and the JUnit output below: a digit run that
+      long looks like a card number to the content checks, and the milliseconds mean nothing anyway.)
+
+      The JSON has `config`, `suites`, `errors` and `stats`. `stats` already carries the counts (`unexpected` is the
+      failed one, `expected` the passed). Every test has a `status`, a `results` list (one per attempt) and its
+      `annotations` - which is how the quarantine ticket travels with the test into the report. The third
+      exercise reads this structure.
+
+      **JUnit.** Many dashboards and CI systems read JUnit XML. A flaky test is the interesting case. Run only the
+      flaky test and the failing one, default settings, then with `PLAYWRIGHT_JUNIT_INCLUDE_RETRIES=1`:
+
+      ```bash
+      PLAYWRIGHT_JUNIT_OUTPUT_FILE=results.xml npx playwright test -c support/ci-demo.config.ts --retries=1 --grep "3-D Secure|ledger" --reporter=junit > /dev/null
+      sed -n 1,2p results.xml | cut -c1-120; grep -c "<testcase" results.xml; grep -o '<failure message="[^"]*"' results.xml
+      PLAYWRIGHT_JUNIT_INCLUDE_RETRIES=1 PLAYWRIGHT_JUNIT_OUTPUT_FILE=retries.xml npx playwright test -c support/ci-demo.config.ts --retries=1 --grep "3-D Secure" --reporter=junit > /dev/null
+      grep -o '<flakyFailure message="[^"]*"' retries.xml
+      ```
+
+      ```text
+      <testsuites id="" name="" tests="2" failures="1" skipped="0" errors="0" time="1.88614...">
+      <testsuite name="ci-demo.spec.ts" timestamp="2026-12-02T09:20:34.579Z" hostname="demo" tests="2" failures="1" skipped="0
+      2
+      <failure message="ledger total (minor units)"
+      <flakyFailure message="the challenge frame was not ready on the first attempt"
+      ```
+
+      By default the flaky test is **one `<testcase>` with no failure element** - to a dashboard that reads only
+      `failures=`, it is green and its first failure is invisible. With the include-retries setting the failed first
+      attempt appears as a `<flakyFailure>` inside the same test case. (Observed on 1.64.0; the setting is not in
+      the option table of the reporters page, so check it on your version.) Either way, flakiness needs its own
+      signal - the JSON `status`, the HTML report, or `--fail-on-flaky-tests`.
+
+      **HTML.** The report is a folder; opening it needs a server, which `show-report` provides, and it accepts a
+      zip - the shape of a downloaded CI artefact:
+
+      ```bash
+      PLAYWRIGHT_HTML_OPEN=never npx playwright test -c support/ci-demo.config.ts --retries=1 --reporter=html > /dev/null; echo "exit=$?"
+      ls playwright-report; ls playwright-report/data | sed 's/^[0-9a-f]\{40\}/<sha1>/'
+      (cd playwright-report && zip -qr ../playwright-report.zip .); ls -l playwright-report.zip | awk '{print $5" bytes"}'
+      npx playwright show-report playwright-report.zip --port 9391 &   # then: curl -s -o /dev/null -w "%{http_code}\n" http://localhost:9391/
+      ```
+
+      ```text
+      exit=1
+      data
+      index.html
+      trace
+      <sha1>.md
+      <sha1>.zip
+      <sha1>.zip
+      <sha1>.md
+      630829 bytes
+      ```
+
+      The `curl` printed `200` and `show-report` printed `Serving HTML report at http://localhost:9391`. (I did not open
+      the page in a browser for this lesson, so what the page looks like is not shown here.) Notice what is inside:
+      `data/` holds the traces (`.zip`) and error context (`.md`) of the attempts that kept them, and `trace/` is the
+      trace viewer itself - the report is **self-contained**, so uploading `playwright-report/` is enough to open
+      traces later. `PLAYWRIGHT_HTML_OPEN=never` matters on CI: the default is to open the report in a browser if
+      tests failed, and there is no browser to open.
+
+  - id: run-trace
+    kind: steps
+    concepts: [pw-ci-reporters-and-evidence]
+    title: "Run 3: which attempt leaves a trace"
+    body: |
+      Same suite, one retry, two trace modes, listing the `trace.zip` files each leaves in `test-results`
+      (the long test names are shortened by `sed`):
+
+      ```bash
+      for mode in on-first-retry retain-on-failure; do
+        rm -rf test-results
+        npx playwright test -c support/ci-demo.config.ts --retries=1 --trace=$mode --reporter=dot > /dev/null 2>&1
+        echo "--trace=$mode"; find test-results -name trace.zip | sed 's#test-results/ci-demo-##; s#-demo##' | sort
+      done
+      ```
+
+      ```text
+      --trace=on-first-retry
+      checkout-3-D-Secure-challenge-completes-quarantine-retry1/trace.zip
+      settlement-ledger-total-equals-the-settlement-report-retry1/trace.zip
+      --trace=retain-on-failure
+      checkout-3-D-Secure-challenge-completes-quarantine/trace.zip
+      settlement-ledger-total-equals-the-settlement-report-retry1/trace.zip
+      settlement-ledger-total-equals-the-settlement-report/trace.zip
+      ```
+
+      Read the first line of each block for the flaky 3-D Secure test. `on-first-retry` kept `...-retry1`, the trace
+      of the attempt that **passed**. `retain-on-failure` kept the trace with no suffix, the **first attempt that
+      failed** - the evidence you want. Passing tests leave nothing in either mode; `trace: 'on'` would keep all six
+      tests' traces (the lesson's mistakes section says why that costs storage). The docs also list
+      `retain-on-first-failure` and `retain-on-failure-and-retries` for 1.64.0's types; I did not run those.
+
+      **Screenshots and video** follow the same attempt-based modes (`screenshot: 'only-on-failure'`,
+      `'on-first-failure'`; `video: 'on-first-retry'`, `'retain-on-failure'`...), but this demo suite has no page, so
+      none were produced here. The practice project's own config uses `trace: 'retain-on-failure'` and
+      `screenshot: 'only-on-failure'`.
+
+  - id: run-shards
+    kind: steps
+    concepts: [pw-ci-sharding-and-merge]
+    title: "Run 4: two shards, two blobs, one merged report"
+    body: |
+      Each shard below is what one matrix job would do. The commands run the shards one after another on this
+      machine with `CI=1`; after each one, the blob zip is copied into `all-blob-reports/`, as the artefact
+      download step would do (a new run clears `blob-report/`).
+
+      ```bash
+      rm -rf blob-report all-blob-reports; mkdir all-blob-reports
+      for i in 1 2; do
+        CI=1 npx playwright test -c support/ci-demo.config.ts --shard=$i/2 --reporter=blob > /dev/null 2>&1
+        echo "shard $i/2 exit=$?"; ls blob-report; cp blob-report/*.zip all-blob-reports/
+      done
+      npx playwright merge-reports --reporter=list ./all-blob-reports > merged.txt 2>&1; echo "merge-reports exit=$?"
+      sed -n 3,10p merged.txt; tail -7 merged.txt
+      ```
+
+      ```text
+      shard 1/2 exit=0
+      report-1.zip
+      shard 2/2 exit=1
+      report-2.zip
+      merge-reports exit=0
+
+        ✓  1 [demo] › support/ci-demo.spec.ts:8:7 › checkout › creates a PENDING order @smoke (29ms)
+        ✓  2 [demo] › support/ci-demo.spec.ts:13:7 › checkout › refund of a settled order is accepted @smoke (124ms)
+        ✘  3 [demo] › support/ci-demo.spec.ts:19:7 › checkout › 3-D Secure challenge completes @quarantine (46ms)
+        ✓  4 [demo] › support/ci-demo.spec.ts:19:7 › checkout › 3-D Secure challenge completes @quarantine (retry #1) (49ms)
+        ✓  5 [demo] › support/ci-demo.spec.ts:28:7 › settlement › lists the settlement batches @smoke (8ms)
+        ✘  6 [demo] › support/ci-demo.spec.ts:32:7 › settlement › ledger total equals the settlement report (69ms)
+        ✘  7 [demo] › support/ci-demo.spec.ts:32:7 › settlement › ledger total equals the settlement report (retry #1) (78ms)
+        1 failed
+          [demo] › support/ci-demo.spec.ts:32:7 › settlement › ledger total equals the settlement report ─
+        1 flaky
+          [demo] › support/ci-demo.spec.ts:19:7 › checkout › 3-D Secure challenge completes @quarantine ──
+        1 skipped
+        3 passed (6.2s)
+      ```
+
+      Read it carefully:
+
+      - The suite has `fullyParallel: true`, so the shards split by **test**: shard 1 got the three `checkout`
+        tests, shard 2 the three `settlement` tests (I listed them with `--shard=1/2 --list`). The blob names are
+        `report-1.zip` and `report-2.zip` here: no filters were passed, so there is no hash in the name (the docs
+        describe `report-<hash>-<shard>.zip` for filtered runs).
+      - **Shard 1 exited 0** (its only problem was a flaky test) and **shard 2 exited 1**. The merged list shows the whole
+        run again - six tests from two machines - and `1 failed, 1 flaky, 1 skipped, 3 passed`.
+      - **`merge-reports` exited 0**, although the merged run contains a failure. The merge only rebuilds a report.
+        On GitHub the build is red because the shard 2 *job* failed (its `npx playwright test` exited 1), and the
+        merge job - with `if: ${{ !cancelled() }}` - still ran to produce the report.
+
+  - id: run-exit-codes
+    kind: steps
+    concepts: [pw-ci-run-policy]
+    title: "Run 5: what fails a build - exit codes, a quarantine check and the workflow checker"
+    body: |
+      A small script runs the suite in eight situations and prints only the exit code of `npx playwright test`
+      (output is discarded; the dot reporter is used):
+
+      ```bash
+      run() { label="$1"; shift; "$@" >/dev/null 2>&1; printf '%-46s exit=%s\n' "$label" "$?"; }
+      C="npx playwright test -c support/ci-demo.config.ts --reporter=dot"
+      run "only passing tests (--grep @smoke)"        $C --grep @smoke
+      run "a failing test (retries 0)"                 $C
+      run "flaky only (retry fixes it)"                $C --grep "3-D Secure" --retries=1
+      run "flaky only + --fail-on-flaky-tests"         $C --grep "3-D Secure" --retries=1 --fail-on-flaky-tests
+      run "no test matches (--grep nothing-matches)"   $C --grep nothing-matches
+      run "no test matches + --pass-with-no-tests"     $C --grep nothing-matches --pass-with-no-tests
+      run "skipped only (--grep partial)"              $C --grep "partial capture"
+      run "test.only with CI=1 (forbidOnly)"           env CI=1 npx playwright test -c support/ci-demo-only.config.ts --reporter=dot
+      ```
+
+      ```text
+      only passing tests (--grep @smoke)             exit=0
+      a failing test (retries 0)                     exit=1
+      flaky only (retry fixes it)                    exit=0
+      flaky only + --fail-on-flaky-tests             exit=1
+      no test matches (--grep nothing-matches)       exit=1
+      no test matches + --pass-with-no-tests         exit=0
+      skipped only (--grep partial)                  exit=0
+      test.only with CI=1 (forbidOnly)               exit=1
+      ```
+
+      Three of these surprise people. **Flaky is green** unless you opt out. **A filter that matches nothing is red**
+      (a typo in `--grep @smoke` would otherwise be a green build that tested nothing) - and
+      `--pass-with-no-tests` deliberately reverses that. **Skipped is green**: a suite that is all skips passes.
+      The docs describe the other causes as "exit with an error" (`forbidOnly`, `failOnFlakyTests`, `maxFailures`);
+      the numbers above are from this machine. A syntax error in a spec file also fails the run: in an earlier JSON
+      run of this suite a typo produced `errors: [ { message: "SyntaxError: ..." }, { message: "Error: No tests
+      found" } ]` and no failed *test* at all - which is why the JSON exercise counts `errors`.
+
+      **The quarantine check.** The 3-D Secure test carries `{ type: 'quarantine', description: 'PAY-1234 until
+      2026-12-16' }`. `support/ci-quarantine-check.mjs` reads the JSON report and fails on a quarantine that has no
+      ticket and date, or an expired one. Today's date, and then a date after the expiry:
+
+      ```bash
+      node support/ci-quarantine-check.mjs results.json; echo "exit=$?"
+      node support/ci-quarantine-check.mjs results.json --today=2026-12-17; echo "exit=$?"
+      ```
+
+      ```text
+      ok       ci-demo.spec.ts > checkout > 3-D Secure challenge completes @quarantine: PAY-1234 until 2026-12-16
+      exit=0
+      EXPIRED  ci-demo.spec.ts > checkout > 3-D Secure challenge completes @quarantine: PAY-1234 expired on 2026-12-16
+      exit=1
+      ```
+
+      A quarantine is a loan with a due date. When it expires the build goes red until someone fixes the test or
+      renews the ticket on purpose.
+
+      **The workflow checker.** The reference solution of the third exercise run over the two payments workflows
+      from the code section, and over a copy with three deliberate breaks
+      (`sed 's#actions/checkout@v6#actions/checkout@main#; /if: \${{ !cancelled() }}/d; /retention-days/d' pr-smoke.yml > broken.yml`):
+
+      ```text
+      pr-smoke.yml
+        ok   pinned-actions   every action has a version
+        ok   browser-deps     install --with-deps
+        ok   artifact-upload  1 upload step(s), run after failures
+        ok   retention-days   every upload has retention-days
+        ok   no-secret-echo   no secret is echoed or written into a command
+      nightly.yml
+        ok   pinned-actions   every action has a version
+        ok   browser-deps     install --with-deps
+        ok   artifact-upload  2 upload step(s), run after failures
+        ok   retention-days   every upload has retention-days
+        ok   no-secret-echo   no secret is echoed or written into a command
+      broken.yml
+        FAIL pinned-actions   line 9: actions/checkout@main
+        ok   browser-deps     install --with-deps
+        FAIL artifact-upload  line 17: the upload step needs if: ${{ !cancelled() }} to run after failed tests
+        FAIL retention-days   line 17: retention-days must be a whole number from 1 to 90
+        ok   no-secret-echo   no secret is echoed or written into a command
+      ```
+
+      This is a **text check, not a YAML parser** and not GitHub's own validation: it passes workflows that are
+      invalid for other reasons, and it checks only these five practices. It is a code-review aid.
+
+  - id: run-read-report
+    kind: steps
+    concepts: [pw-ci-reporters-and-evidence]
+    title: "Run 6: read a failing report - a custom reporter and a JSON summary"
+    body: |
+      **The failure block of the terminal output** has the same anatomy every time (compare the first run above):
+
+      1. a header: `N) [project] › file:line:column › full test title` - the title path, so you can find the test;
+      2. the `Error:` message - the custom message if the assertion had one (`ledger total (minor units)`), then the
+         matcher's own text;
+      3. `Expected:` and `Received:` - here `2000` and `1999`, one minor unit apart: a rounding or an off-by-one,
+         not a locator problem;
+      4. a code frame with `>` on the failing line, and the `at file:line:column`;
+      5. when a retry also failed, a `Retry #1` section **per attempt** - if attempt 1 and attempt 2 fail
+         *differently*, you are looking at flakiness or state, not one defect;
+      6. paths to the evidence: `error-context.md`, and `trace.zip` with the `show-trace` command.
+
+      **A custom reporter** (the reference solution of the first exercise) prints one line per test with its **final**
+      outcome and a summary, run with `--reporter=<file>`:
+
+      ```bash
+      npx playwright test -c support/ci-demo.config.ts --retries=1 --reporter="$PWD/solutions/ci/ci-summary-reporter.ts"; echo "exit=$?"
+      ```
+
+      ```text
+      PASSED  ci-demo.spec.ts > checkout > creates a PENDING order @smoke
+      PASSED  ci-demo.spec.ts > checkout > refund of a settled order is accepted @smoke
+      FLAKY   ci-demo.spec.ts > checkout > 3-D Secure challenge completes @quarantine (2 attempts)
+      PASSED  ci-demo.spec.ts > settlement > lists the settlement batches @smoke
+      FAILED  ci-demo.spec.ts > settlement > ledger total equals the settlement report (2 attempts)
+      SKIPPED ci-demo.spec.ts > settlement > partial capture of a split order
+      SUMMARY passed=3 failed=1 flaky=1 skipped=1
+      exit=1
+      ```
+
+      **A JSON summary** (the reference solution of the second exercise) over `results.json` - failed, flaky and
+      the slowest three tests, counting every attempt's time:
+
+      ```bash
+      node analyse.mjs results.json    # analyse.mjs: import { summariseReport } from './solutions/ci/ci-flaky-report.ts'; console.log(summariseReport(report, 3))
+      ```
+
+      ```text
+      {
+        failed: [
+          '[demo] › ci-demo.spec.ts › settlement › ledger total equals the settlement report'
+        ],
+        flaky: [
+          '[demo] › ci-demo.spec.ts › checkout › 3-D Secure challenge completes @quarantine'
+        ],
+        slowest: [
+          {
+            name: '[demo] › ci-demo.spec.ts › settlement › ledger total equals the settlement report',
+            durationMs: 140
+          },
+          {
+            name: '[demo] › ci-demo.spec.ts › checkout › refund of a settled order is accepted @smoke',
+            durationMs: 132
+          },
+          {
+            name: '[demo] › ci-demo.spec.ts › checkout › 3-D Secure challenge completes @quarantine',
+            durationMs: 96
+          }
+        ],
+        errorCount: 0
+      }
+      ```
+
+      The durations are **this machine, one run** and differ every time. The *shape* is the point: the failed list
+      is the red, the flaky list is the work a green build hides, and the slowest list is where the time goes.
+
+      **From the artefact to a fix.** Download the artefact (from the docs, not run here: the Actions run page lists
+      it), then `npx playwright show-report playwright-report.zip` (the form that ran above), open the failed or flaky
+      test, read the error and the attempts, and open the trace of the failing attempt - that is why
+      `retain-on-failure` was chosen.
+
+  - id: example
+    kind: example
+    concepts: [pw-ci-run-policy, pw-ci-reporters-and-evidence]
+    title: "Real-world example: a nightly run, a PR smoke run, and a quarantined 3-D Secure test"
+    body: |
+      SandPay's web team has 140 Playwright tests. Running all of them on every pull request takes 38 minutes, so
+      people started merging with the suite still running. (The numbers in this story are invented to make a point;
+      only the demo-suite runs above are measured.)
+
+      **What they decided:**
+
+      - **PR smoke:** 12 tests tagged `@smoke` - catalog loads, an order reaches PENDING, a refund is accepted -
+        about 4 minutes, one retry, quarantined tests excluded. Required to merge.
+      - **Nightly full run:** all tests, 4 shards, `fail-fast: false`, blob reports merged into one HTML report,
+        seven days of history. A red night opens a ticket for the morning.
+      - **One flaky test:** "3-D Secure challenge completes" fails the first attempt about one night in ten (the
+        challenge frame is sometimes not ready). It was passing on the retry, so the build was green for a month.
+
+      **The judgement call.** The first idea was `retries: 3` so the night stays green. The reviewer's objection:
+      a retry hides **why** the first attempt failed, and the first attempt is what a customer with a slow device
+      experiences. They did this instead:
+
+      1. a ticket (`PAY-1234`) describing the observed failure, with the trace of a failing attempt attached
+         (`retain-on-failure` kept it);
+      2. the test tagged `@quarantine` and annotated `PAY-1234 until 2026-12-16`, so the PR run and the nightly gate
+         both exclude it, **and** it runs in its own non-blocking lane every night so the failure rate keeps being
+         measured;
+      3. the quarantine check from "Run 5" in the pipeline: an expired or ticket-less quarantine fails the build;
+      4. `--fail-on-flaky-tests` on the *nightly* only, so a new flaky test turns the night red once, gets a
+         ticket, and either a fix or a dated quarantine.
+
+      **What they did not do:** delete the test (the 3-D Secure path is a revenue path), or raise `retries` until
+      the dashboard was green. Two weeks later the ticket was fixed (the test now waits for the challenge frame to
+      be ready) and the annotation was removed. Had nobody fixed it, the check would have turned the build red on
+      2026-12-17 and forced the decision.
+
+  - id: tests
+    kind: tests
+    concepts: [pw-ci-run-policy, pw-ci-reporters-and-evidence, pw-ci-sharding-and-merge]
+    title: "Tests for the pipeline itself"
+    body: |
+      A pipeline is software; test it before you trust it. Each row is a deliberate break on a branch.
+
+      | ID | Break | Expected result | Evidence |
+      |---|---|---|---|
+      | C1 | commit a `test.only` | build red; the log names the file and test (`forbidOnly`) | the error line, exit code 1 |
+      | C2 | make one test fail on every attempt | build red; the report **is** uploaded (`!cancelled()`) | the artefact exists; the failed test opens with its trace |
+      | C3 | make one test fail only on the first attempt | build green; the test is listed as flaky; with `--fail-on-flaky-tests` the build is red | the flaky list; the exit code |
+      | C4 | cancel a run by hand | no report is uploaded and no stale report from an earlier run appears | the Actions run page |
+      | C5 | change `--grep @smoke` to a tag that does not exist | build red ("No tests found") | the error and the exit code |
+      | C6 | fail one shard of four | that shard's job is red; the merged report still has **all** shards' tests | merge job ran; the HTML report test count |
+      | C7 | re-run a failed workflow | the second upload does not clash with the first (`github.run_attempt` in the name) | two artefacts, attempts 1 and 2 |
+      | C8 | let a quarantine expire | the quarantine check fails | its output and exit code |
+      | C9 | print a secret on a branch (a throwaway test key) | it is redacted in the log - but treat that as a failure of the workflow, rotate the key and remove the line | the log; GitHub warns that redaction "is not guaranteed" |
+      | C10 | set `globalTimeout` below the suite's duration | the run stops, reporters still write their files, the build is red | the partial report |
+
+  - id: mistakes
+    kind: mistakes
+    concepts: [pw-ci-run-policy, pw-ci-reporters-and-evidence, pw-ci-sharding-and-merge]
+    title: Common mistakes
+    body: |
+      - **Uploading the report only on success.** The default `if` is `success()`; a failed run skips the upload. Use
+        `if: ${{ !cancelled() }}` (not `always()`, which also runs when the run was cancelled and "may hang until it
+        times out").
+      - **A matrix with the default `fail-fast`.** GitHub cancels the other shards on the first failure, so the merged
+        report is incomplete. Set `fail-fast: false` for shards.
+      - **Giving every shard the same artefact name.** The uploads collide or overwrite each other; include the shard
+        index in the name.
+      - **A merge job with `needs` and no `if`.** When a shard fails, the merge job is skipped and the failed night
+        has no report.
+      - **Reading the verdict from the merge job.** It exits 0 on a failed merged run (observed). The shard jobs are the
+        gate.
+      - **`retries: 3` to make the build green.** It converts a failure into a flaky pass that nobody reads. Retries
+        are a diagnostic tool plus a short-term shield, with a flaky list someone reads and a ticket for each entry.
+      - **Counting `onTestEnd` calls in a custom reporter.** It fires per attempt. Ask the `TestCase` for the final
+        outcome.
+      - **A reporter that throws.** Playwright swallows reporter errors, so the build stays green and the report is
+        silently incomplete. Wrap and handle errors yourself.
+      - **`trace: 'on'` in CI "to be safe".** Every test's trace is kept: large artefacts, slow uploads, and the one
+        you need is buried. Use `retain-on-failure` or `on-first-retry` and know which attempt each keeps.
+      - **More workers on a small runner.** The docs' advice is one worker on CI for stability, and sharding for
+        speed; their CircleCI section warns that more workers than cores causes "unnecessary timeouts and failures", which look like flaky tests.
+      - **Container image and package out of step.** The image tag must match the Playwright version in the
+        lockfile, or Playwright cannot find the browsers. Pin both.
+      - **Unpinned actions and secrets in command text.** `@main` can change under you; a secret pasted into a `run:`
+        line is printed by `set -x` or an `echo`. Use a version tag at least (a full commit SHA for third-party
+        actions, per GitHub's guidance) and pass secrets with `env:`.
+      - **Copying from the docs without checking the version.** The docs in December 2026 describe a reporter that
+        1.64.0 does not have. Run the command you copied.
+      - **A quarantine with no ticket and no date.** That is deleting the test with extra steps.
+
+      **A debugging method for "it failed only on CI":** (1) get the report and the trace of the failing attempt; (2)
+      compare the first and second attempts' errors; (3) look at what is different on the runner (workers, CPU, the
+      environment variables the config reads, the base URL); (4) reproduce with `CI=1` and `--workers=1` locally;
+      (5) only then change the test.
+
+  - id: tradeoffs
+    kind: tradeoffs
+    concepts: [pw-ci-run-policy, pw-ci-reporters-and-evidence, pw-ci-sharding-and-merge]
+    title: Trade-offs
+    body: |
+      | Choice | Gains | Costs |
+      |---|---|---|
+      | `install --with-deps` on the runner | no custom image; always the browser your version needs | a download on every run (the docs say caching is not worth it) |
+      | the Playwright container image | consistent OS for screenshots; no OS package install | the tag must track your Playwright version; the image is for "testing and development purposes only", not for visiting untrusted sites |
+      | `retries: 1` on CI | absorbs rare infrastructure blips | hides first-attempt failures; flaky tests need a separate process |
+      | `workers: 1` | stable and reproducible | slow - pay for speed with shards |
+      | `trace: 'retain-on-failure'` | the failing attempt's trace even when a retry passes | every test is recorded, so a little run time; storage only for failures |
+      | `trace: 'on-first-retry'` | cheaper recording (only retries) | for a flaky test it keeps the **passing** retry, not the failure |
+      | JUnit XML | tools everywhere understand it | default output hides flaky tests unless you include retries |
+      | `html` report | people can open traces | a folder (about 630 KB zipped for six tiny tests here), so retention matters |
+      | `github` reporter | annotations on the pull request | noisy with a matrix |
+      | sharding | the wall-clock time falls roughly with the shard count | more runner minutes, a merge job, and uneven shards if test files are uneven and `fullyParallel` is off |
+      | a quarantine lane | keeps measuring a flaky test | needs an owner and a date, or it becomes a graveyard |
+
+  - id: summary
+    kind: summary
+    title: Summary and quick reference
+    body: |
+      - CI is a verdict (exit code) plus evidence (reports, traces). Design both.
+      - `CI` is set by the runner; Playwright uses it only for the default reporter (`dot` on CI, `list` locally).
+        `forbidOnly`, `retries`, `workers` change because **your config reads it**.
+      - Outcomes with retries: passed, **flaky** (green unless `--fail-on-flaky-tests`), failed. A filter matching nothing
+        is red unless `--pass-with-no-tests`; skipped is green.
+      - Observed on 1.64.0: `merge-reports` exits 0 on a failed merged run. The shard jobs decide the build.
+      - Reporters: `list`, `line`, `dot`, `html`, `json`, `junit`, `blob`, `github`, custom. Combine them. `onTestEnd` is per
+        attempt; use `test.outcome()` for the final result; a reporter's `onEnd` can change the status.
+      - Evidence: `retain-on-failure` keeps the failing attempt's trace; `on-first-retry` keeps the first retry's.
+        Upload with `if: ${{ !cancelled() }}` and a `retention-days` you chose.
+      - Sharding: `--shard=x/y`, `fullyParallel` for even shards, `fail-fast: false`, blob reporter, a unique artefact
+        name per shard, a merge job with `needs` and `if: ${{ !cancelled() }}`, `npx playwright merge-reports --reporter html`.
+      - Workflow hygiene: `npm ci`, `install --with-deps` or a pinned container image, pinned actions, secrets via `env:`,
+        a `globalTimeout` below the job limit.
+      - Payments: smoke on PRs, full run nightly; quarantine flaky tests with a ticket and an expiry date, in their own
+        lane, rather than retrying silently.
+      - Docs move faster than your version: run what you copy.
+
+exercises:
+  - id: ci-forbid-only-effect
+    type: mcq
+    concept: pw-ci-run-policy
+    skill: application
+    title: A test.only reaches CI
+    prompt: |
+      A developer commits `test.only('refund is accepted', ...)` in `refund.spec.ts`. The config has
+      `forbidOnly: !!process.env.CI` and the CI runner sets `CI=true`. What does the CI run do?
+    options:
+      - id: only-runs
+        text: "Runs only the focused test and reports a green build, as it does on a laptop"
+        feedback: "That is the local behaviour - the reason forbidOnly exists. With the CI variable read by the config, the setting is on."
+      - id: error-exit
+        text: "Stops with an error naming the focused test, and exits non-zero"
+        feedback: "Correct. The run printed `item focused with '.only' is not allowed due to the 'forbidOnly' option` and exited with 1 in this lesson's run."
+      - id: skip-focused
+        text: "Ignores the `.only` and runs the whole suite, so that no coverage is lost on the way"
+        feedback: "Playwright does not ignore it silently; it refuses the run. Ignoring it would hide the mistake instead of surfacing it."
+      - id: fail-others
+        text: "Runs the focused test and marks every other test as failed in the final report"
+        feedback: "The other tests are not marked failed; with forbidOnly nothing runs at all, and the focused test is named in the error."
+    correct: [error-exit]
+    hints:
+      - "Which setting reads the CI variable - Playwright itself, or your config?"
+      - "What would a green build tell the team if only one test had run?"
+    solution: |
+      **An error that names the test, and exit code 1.** `forbidOnly` makes a forgotten `.only` a red build instead
+      of a green one that tested a single test. Confirm it by running `CI=1 npx playwright test -c
+      support/ci-demo-only.config.ts`.
+    followUp: |
+      Which other settings in your config read `process.env.CI`, and what would break if the runner did not set it?
+
+  - id: ci-flaky-is-green
+    type: mcq
+    concept: pw-ci-run-policy
+    skill: analysis
+    title: "One flaky, build green"
+    prompt: |
+      The nightly log ends with `142 passed`, `1 flaky` and the job is green. The flaky test is the 3-D Secure
+      challenge. A colleague says "green means it's fine". What is the best response?
+    options:
+      - id: raise-retries
+        text: "Raise retries to 3 so the test stops showing up as flaky in the nightly summary and dashboard"
+        feedback: "That hides the first-attempt failure further. The test is still unreliable; you just stopped looking."
+      - id: ignore
+        text: "Agree with the colleague, because a green build means every test passed on its first attempt"
+        feedback: "Not quite: green means no test failed on every attempt. Flaky means the first attempt failed."
+      - id: investigate
+        text: "Not fine: read the failing attempt's trace, ticket it, then fix or quarantine it"
+        feedback: "Correct. Flaky is a real failure on the first attempt; the exit code is 0 unless you ask for --fail-on-flaky-tests."
+      - id: delete
+        text: "Delete the test, because a flaky test cannot be trusted and costs more than it protects"
+        feedback: "The 3-D Secure path earns revenue and the test found a real symptom. Deleting loses coverage; quarantine with a ticket keeps it measured."
+    correct: [investigate]
+    hints:
+      - "What do the exit codes in Run 5 say about a flaky-only run?"
+      - "Which evidence do you have for the failed first attempt?"
+    solution: |
+      **Treat it as a failure that retries absorbed.** In Run 5 a flaky-only run exits 0 and `--fail-on-flaky-tests`
+      makes it exit 1. Pull the trace of the *failing* attempt (`retain-on-failure` keeps it), ticket it, and either
+      fix it or quarantine it with an expiry date.
+    followUp: |
+      Would you turn on `--fail-on-flaky-tests` for pull requests, for the nightly run, or both? Justify.
+
+  - id: ci-upload-skipped
+    type: mcq
+    concept: pw-ci-run-policy
+    skill: analysis
+    title: The report that was never uploaded
+    prompt: |
+      Evidence from a workflow run: the step "Run Playwright tests" failed, and the next step "Upload report"
+      shows as **skipped**. The upload step has `with: path: playwright-report/` and `retention-days: 7` and no `if`.
+      What is the cause and the fix?
+    options:
+      - id: path
+        text: "The path is wrong; change it to `test-results/` so the upload can find the report files"
+        feedback: "A wrong path makes the upload warn that no files were found - the step still runs. This step did not run."
+      - id: continue-on-error
+        text: "Set `continue-on-error: true` on the test step, so later steps always run"
+        feedback: "That makes the test step count as passed: the build would go green with failing tests."
+      - id: cancelled
+        text: "By default a step needs the earlier steps to succeed; add `if: ${{ !cancelled() }}`"
+        feedback: "Correct. This is the condition used in the Playwright docs' workflow."
+      - id: retention
+        text: "Retention of 7 days is too short; raise it to 30 so the report is kept long enough"
+        feedback: "Retention decides how long a stored artefact lives, not whether the step runs."
+    correct: [cancelled]
+    hints:
+      - "What decides whether a step runs after a failed step?"
+    solution: |
+      **The default step condition is success of the previous steps.** A failed test step skips the upload, exactly
+      when you need it. `if: ${{ !cancelled() }}` runs it after failures but not after a cancel (GitHub's docs prefer it
+      to `always()`). The workflow checker's `artifact-upload` rule flags this.
+    followUp: |
+      Run C4 in the tests section cancels a run by hand. What should the artefact list show, and why?
+
+  - id: ci-pin-third-party
+    type: mcq
+    concept: pw-ci-run-policy
+    skill: application
+    title: Pinning an action
+    prompt: |
+      Your workflow uses a third-party action that publishes a reusable step. Following GitHub's secure-use guidance,
+      which reference is the safest?
+    options:
+      - id: main
+        text: "`owner/action@main`, so you always get the latest fixes and security patches"
+        feedback: "A branch moves; whoever controls it changes what your workflow runs, with access to your secrets. The checker rejects it."
+      - id: tag
+        text: "`owner/action@v3`, because a tag is a version number that stays the same"
+        feedback: "A tag can be moved to another commit. GitHub says to pin to a tag only if you trust the creator."
+      - id: sha
+        text: "`owner/action@` plus the action's full-length commit SHA, with a version comment"
+        feedback: "Correct. GitHub: pin references to a full-length commit SHA - verify it is from the action's repository, not a fork."
+      - id: none
+        text: "`owner/action` with no version, so that the default branch is used"
+        feedback: "That is the same risk as @main and not even explicit. The checker reports a missing version."
+    correct: [sha]
+    hints:
+      - "Which reference cannot be changed after you reviewed it?"
+    solution: |
+      **The full-length commit SHA.** The Playwright docs' own sample uses tags (`@v6`) for first-party `actions/*`;
+      the checker in this lesson accepts a tag and rejects branches and missing versions, so it is a floor, not the
+      strictest policy.
+    followUp: |
+      How would you keep SHA-pinned actions up to date without doing it by hand?
+
+  - id: ci-trace-keep-failure
+    type: mcq
+    concept: pw-ci-reporters-and-evidence
+    skill: analysis
+    title: Keep the failing attempt
+    prompt: |
+      With `retries: 1`, a checkout test fails on its first attempt and passes on the retry. You want the trace of the
+      **failed attempt**, and no stored traces for passing tests. Which `trace` setting?
+    options:
+      - id: on-first-retry
+        text: "`'on-first-retry'`, which records the first retry of each failing test"
+        feedback: "That records the first retry - for this test the attempt that passed. In Run 3 it kept `...-retry1`, not the failure."
+      - id: retain
+        text: "`'retain-on-failure'`"
+        feedback: "Correct. It records every run and keeps the trace of every failed attempt, even when a later retry passes."
+      - id: on
+        text: "`'on'`, which records and keeps a trace for every run of every test"
+        feedback: "It keeps the failed attempt but also keeps every passing test's trace - the storage you wanted to avoid."
+      - id: on-all-retries
+        text: "`'on-all-retries'`, which records a trace for every retry attempt"
+        feedback: "Still records only retries, so the first (failed) attempt is not traced."
+    correct: [retain]
+    hints:
+      - "Which attempt does each mode record: the first run, the retries, or both?"
+    solution: |
+      **`'retain-on-failure'`.** Run 3 listed the files: for the flaky 3-D Secure test it kept the trace with no suffix
+      (the failed first attempt), while `on-first-retry` kept `...-retry1` (the passing one).
+    followUp: |
+      A test fails on both attempts. How many traces does `retain-on-failure` keep for it, and how many does
+      `on-first-retry`?
+
+  - id: ci-reporter-set
+    type: mcq
+    concept: pw-ci-reporters-and-evidence
+    skill: application
+    title: Reporters for three readers
+    prompt: |
+      On CI you want a short terminal log, a JUnit file for a dashboard, and an HTML report people can download that
+      does not try to open a browser. Which `reporter` value does that?
+    options:
+      - id: html-only
+        text: "`[['html', { open: 'never' }]]` and read the terminal output of the test step"
+        feedback: "One reporter; no JUnit file. And by default it tries to open the report in a browser if tests failed."
+      - id: three
+        text: "`[['dot'], ['junit', { outputFile: 'results.xml' }], ['html', { open: 'never' }]]`"
+        feedback: "Correct. Reporters combine in an array; `open: 'never'` (or PLAYWRIGHT_HTML_OPEN=never) suits CI."
+      - id: list-json
+        text: "`[['list'], ['json', { outputFile: 'results.json' }], ['html', { open: 'never' }]]`"
+        feedback: "JSON is not JUnit, there is no HTML report, and `list` is the verbose terminal reporter."
+      - id: junit-only
+        text: "`[['junit', { outputFile: 'results.xml' }]]`, and rebuild the HTML report from the XML later"
+        feedback: "HTML cannot be rebuilt from JUnit XML; only a blob report can be merged into other reports."
+    correct: [three]
+    hints:
+      - "Can one `reporter` entry serve three readers?"
+    solution: |
+      **Combine three reporters.** `dot` keeps the log short (it is also the default on CI), `junit` writes a file
+      for the dashboard, `html` with `open: 'never'` writes the folder to upload.
+    followUp: |
+      Which of the three would you swap for `blob` when you shard, and why?
+
+  - id: ci-junit-hides-flaky
+    type: mcq
+    concept: pw-ci-reporters-and-evidence
+    skill: analysis
+    title: Green dashboard, flaky log
+    prompt: |
+      The terminal log says `1 flaky`, but the team's dashboard, fed by the JUnit file, shows `failures="0"`. What
+      explains it, using this lesson's run?
+    options:
+      - id: bug
+        text: "The dashboard is broken, because JUnit always lists every attempt of a test as a failure"
+        feedback: "It does not. In the default output the flaky test was one testcase with no failure element."
+      - id: skipped
+        text: "Flaky tests are written as skipped in JUnit, so the dashboard does not count them as failures"
+        feedback: "In the run the flaky test was an ordinary testcase; `skipped` counted only the real skipped test."
+      - id: attempts
+        text: "The default JUnit file lists the test once, as passed; include-retries adds the first failure"
+        feedback: "Correct. With `PLAYWRIGHT_JUNIT_INCLUDE_RETRIES=1` the file gained a `flakyFailure` element in the same testcase."
+      - id: retries-off
+        text: "Retries are off in the JUnit run, so the first attempt never failed in that run"
+        feedback: "The log shows a flaky test, so retries were on; the file just does not record the first attempt by default."
+    correct: [attempts]
+    hints:
+      - "Look at the two JUnit greps in Run 2."
+    solution: |
+      **The default JUnit output hides the first attempt.** Observed on 1.64.0 in Run 2: one `<testcase>`, no
+      `<failure>`; with the include-retries setting a `<flakyFailure>` appears. Feed flakiness to the dashboard from the
+      JSON status, or enable the setting after checking it on your version.
+    followUp: |
+      What would you add to the pipeline so a new flaky test cannot go unnoticed even if the dashboard stays green?
+
+  - id: ci-blob-names
+    type: mcq
+    concept: pw-ci-sharding-and-merge
+    skill: application
+    title: What each shard must upload
+    prompt: |
+      Four shards run in a matrix and a final job must produce **one** HTML report. What must each shard job produce and
+      upload for that to work?
+    options:
+      - id: html-each
+        text: "Its own HTML report, uploaded under the same artefact name by every shard job in the matrix"
+        feedback: "Separate HTML reports cannot be merged, and the same name makes the uploads collide."
+      - id: json-each
+        text: "A JSON file per shard, which the final job concatenates into one report file"
+        feedback: "Concatenating JSON loses attachments such as traces and does not rebuild a Playwright report."
+      - id: blob
+        text: "A blob report (`--reporter=blob`), uploaded as `blob-report-<shard>` even after a failure"
+        feedback: "Correct. Blob reports contain everything, attachments included, and `merge-reports` turns them into any report."
+      - id: logs
+        text: "Only the console log of the shard, which the final job parses for failures"
+        feedback: "A log is not a report; the merge needs the blob data."
+    correct: [blob]
+    hints:
+      - "Which reporter's primary function is to be merged later?"
+    solution: |
+      **Blob reports with unique names, uploaded after failures too** (`if: ${{ !cancelled() }}`). The final job
+      downloads `blob-report-*` with `merge-multiple: true` and runs `npx playwright merge-reports --reporter html`.
+    followUp: |
+      What goes wrong in the merged report if shard 3's upload is skipped because the shard failed?
+
+  - id: ci-merge-not-the-gate
+    type: mcq
+    concept: pw-ci-sharding-and-merge
+    skill: analysis
+    title: Which job should block the merge
+    prompt: |
+      A team requires only the `merge-reports` job in branch protection. One shard has a failing test, but the PR is
+      mergeable. Run 4 printed `shard 2/2 exit=1` and `merge-reports exit=0`. What is the correct reading?
+    options:
+      - id: flaky
+        text: "The failure is flaky, so the pipeline is right to let the pull request through"
+        feedback: "The failing test failed every attempt; it is a failure, not a flaky pass."
+      - id: merge-exit
+        text: "merge-reports exits 0 even on a failed run, so require the shard jobs instead"
+        feedback: "Correct. The verdict comes from the exit codes of the jobs that ran the tests."
+      - id: retries
+        text: "merge-reports should be configured with retries so that it fails correctly"
+        feedback: "Retries apply to tests, not to report merging."
+      - id: shard-bug
+        text: "Sharding reports its exit codes incorrectly, so the shard jobs cannot be trusted"
+        feedback: "The shard exit codes were correct (0 and 1); the wrong job was used as the gate."
+    correct: [merge-exit]
+    hints:
+      - "Which processes ran `playwright test`?"
+    solution: |
+      **The shard jobs are the gate.** `merge-reports` only rebuilds a report (observed exit 0 even with a failed
+      test). Branch protection should require the matrix jobs, or a final job that checks `needs.<job>.result`.
+    followUp: |
+      Write the `if` and the check for a final gate job that fails when any shard did not succeed.
+
+  - id: ci-more-workers-or-shards
+    type: mcq
+    concept: pw-ci-sharding-and-merge
+    skill: application
+    title: The suite takes 40 minutes
+    prompt: |
+      The PR suite takes 40 minutes on a 2-core runner with `workers: 1`. The team wants it under 15. Which change fits
+      the Playwright docs' guidance?
+    options:
+      - id: workers-six
+        text: "Set `workers: 6` on the same two-core runner to use more processes at once"
+        feedback: "More workers than cores slows each test and causes timeouts that look flaky (the docs' CircleCI note)."
+      - id: shards
+        text: "Shard the run across several matrix jobs with `fullyParallel: true`, blob reports and a merge job"
+        feedback: "Correct. Sharding adds machines; `fullyParallel` splits by test so the shards are even."
+      - id: retries-three
+        text: "Raise retries to 3, so slow first attempts are retried less often"
+        feedback: "Retries add time, they do not remove it."
+      - id: global
+        text: "Set `globalTimeout` to 15 minutes so that the run ends sooner"
+        feedback: "That stops the run at 15 minutes - an incomplete, red run - without making it faster."
+    correct: [shards]
+    hints:
+      - "Which resource do shards add that workers cannot?"
+    solution: |
+      **Shards.** The docs recommend one worker on CI for stability and, for wider parallelism, sharding across jobs.
+      With `fullyParallel: false` the unit is the file, so uneven files give uneven shards.
+    followUp: |
+      Also decide: is 40 minutes on every PR the right design at all, or should most of it move to a nightly run?
+
+  - id: ci-shard-pipeline-order
+    type: order
+    concept: pw-ci-sharding-and-merge
+    skill: application
+    title: Order the sharded pipeline
+    prompt: |
+      Put the steps of the sharded nightly pipeline in the order they happen.
+    items:
+      - id: install
+        text: "Each matrix job checks out the code, runs `npm ci` and installs the browsers"
+      - id: run
+        text: "Each job runs `npx playwright test --shard=N/4` with the blob reporter"
+      - id: upload
+        text: "Each job uploads `blob-report` as `blob-report-N` with `if: ${{ !cancelled() }}`"
+      - id: wait
+        text: "The merge job starts, because it needs every shard job and runs even if some failed"
+      - id: download
+        text: "The merge job downloads `blob-report-*` with `merge-multiple` into one folder"
+      - id: merge
+        text: "It runs `npx playwright merge-reports --reporter html ./all-blob-reports`"
+      - id: publish
+        text: "It uploads the `playwright-report` folder with a retention period"
+    hints:
+      - "What must exist before anything can be merged?"
+    solution: |
+      **Install, run and upload (per shard), then the merge job: wait, download, merge, publish.** The merge job cannot
+      start before the shards finish, and the blobs must be uploaded - even after a failure - before it can download them.
+    followUp: |
+      Which of these steps would you move into a separate gate job, and why?
+
+  - id: ci-blob-skipped-upload
+    type: debug
+    concept: pw-ci-sharding-and-merge
+    skill: analysis
+    title: The shard that vanished from the report
+    prompt: |
+      The merged nightly report always shows tests from shards 1, 2 and 4 but never from shard 3 on the nights shard 3
+      fails. Click the line that is wrong.
+    language: yaml
+    code: |
+      - name: Run Playwright tests
+        run: npx playwright test --shard=${{ matrix.shardIndex }}/${{ matrix.shardTotal }}
+      - name: Upload blob report
+        if: ${{ success() }}
+        uses: actions/upload-artifact@v5
+        with:
+          name: blob-report-${{ matrix.shardIndex }}
+          path: blob-report
+          retention-days: 1
+    correctLines: [4]
+    lineNotes:
+      - line: 2
+        note: "The shard syntax is right: current shard slash total, taken from the matrix."
+      - line: 7
+        note: "Including the shard index in the name is right; it keeps the four uploads apart."
+    hints:
+      - "What happens to the upload step when the test step fails?"
+    solution: |
+      **Line 4.** `success()` skips the upload when the shard's tests fail, so its blob never reaches the merge job and
+      the failing shard is missing from the report. Use `if: ${{ !cancelled() }}`.
+    followUp: |
+      The merge job has `needs: [playwright-tests]` and no `if`. What else would be missing on a failed night?
+
+  - id: ci-merge-exit-short
+    type: short
+    concept: pw-ci-sharding-and-merge
+    skill: analysis
+    title: Exit code of the merge job
+    prompt: |
+      In one or two paragraphs: explain why `merge-reports` exiting 0 does not make a broken night green, which jobs
+      decide the verdict, and what you would require in branch protection.
+    hints:
+      - "Which commands ran `playwright test`?"
+      - "What does the merge job read, and what does it write?"
+    modelAnswer: |
+      The merge job only reads blob reports and writes a report; it does not run tests, and in the run shown it exited 0
+      even though the merged run had a failure. The verdict comes from the exit codes of the shard jobs, which each ran
+      `npx playwright test`. In branch protection require the shard jobs (the matrix), or add a gate job with
+      `needs` that fails when any shard result is not `success`. The merge job runs with `if: ${{ !cancelled() }}` so the
+      report exists on failed nights, but it is evidence, not the gate.
+    rubric:
+      - States that merge-reports rebuilds a report and does not decide the verdict
+      - Names the shard jobs' exit codes as the verdict
+      - Says what to require in branch protection or a gate job
+      - Mentions that the merge job runs after failed shards so the report exists
+    solution: |
+      The shard jobs decide; the merge job explains.
+    followUp: |
+      How would you tell the team, in the report itself, which shard each failing test ran on?
+
+  - id: ci-pr-vs-nightly-design
+    type: testdesign
+    concept: pw-ci-run-policy
+    skill: application
+    title: PR smoke, nightly full run and a quarantined test
+    prompt: |
+      SandPay's web suite has 140 tests and one flaky 3-D Secure test. Design the CI plan: what runs on pull requests,
+      what runs nightly, how the flaky test is handled, and what evidence each run leaves. For each part give the
+      preconditions, the settings, the expected result and the **evidence**.
+    hints:
+      - "Which tests must pass before anybody merges, and which can wait until the night?"
+      - "Where does a flaky test run, and who decides when that stops?"
+    modelAnswer: |
+      - **PR smoke:** precondition: tests tagged `@smoke` exist (about a dozen: catalog, order reaches PENDING, refund
+        accepted). Run `--grep @smoke --grep-invert @quarantine`, one retry, `forbidOnly`, global timeout, one worker.
+        Expected: green in a few minutes; required for merge. Evidence: HTML report uploaded with `!cancelled()`, 7 days;
+        trace of the failing attempt (`retain-on-failure`).
+      - **Nightly full run:** all tests except the quarantine, sharded, `fail-fast: false`, blob reports merged to HTML,
+        `--fail-on-flaky-tests` so a new flaky test turns the night red once. Expected: red opens a ticket. Evidence:
+        merged HTML report, 14 days; JSON for the flaky and slow lists.
+      - **Quarantine:** `@quarantine` plus an annotation `PAY-1234 until <date>`; runs in its own non-blocking lane; a
+        check fails the build when the ticket or date is missing or past. Expected: fixed or deliberately renewed by the
+        date. Evidence: ticket with the failing attempt's trace and the failure rate from the lane.
+    rubric:
+      - Separates a fast PR subset from a nightly full run
+      - Excludes the flaky test from the blocking runs but keeps running it in its own lane
+      - Gives the quarantine a ticket and an expiry date, and a check that enforces them
+      - Chooses evidence (report upload after failures, trace of the failing attempt) and a retention period
+      - Does not use extra retries to make the flaky test green
+    solution: |
+      Fast gate, thorough night, a flaky test that stays visible with an owner and a date.
+    followUp: |
+      The quarantine expires tomorrow and the ticket is not fixed. What are your options, and which one do you pick?
+
+  - id: interview-playwright-ci
+    type: interview
+    concept: pw-ci-run-policy
+    skill: application
+    title: "Interview: Playwright on CI for a payments app"
+    prompt: |
+      **Interviewer:** "You join a team whose Playwright suite runs on every push and fails a few times a week for no
+      clear reason. How do you set up CI so failures are diagnosable, and what do you do about flaky tests?"
+    hints:
+      - "Verdict and evidence, workers and retries, reporters and traces, flaky policy."
+    modelAnswer: |
+      - First make the verdict and the evidence explicit: `forbidOnly` on CI, a global timeout, one worker (or shards
+        for speed), `retries` of at most one, and `trace: 'retain-on-failure'` so the failing attempt is recorded.
+      - Always upload the report with `if: ${{ !cancelled() }}`; retention days chosen; reporters `dot` plus `html` plus
+        JSON or JUnit for tooling. When sharded: blob reports and a merge job, with the shard jobs as the gate.
+      - Read the flaky list each night. A flaky test gets a ticket with the failing trace and either a fix or a dated
+        quarantine in its own lane. I would not hide it behind more retries, particularly in payments where the first
+        failure may be a real race such as a double submit.
+      - Keep the workflow safe: pinned actions, secrets via `env`, browsers via `--with-deps` or a version-matched image.
+    followUps:
+      - What is the difference between a flaky test and a failed test in Playwright's output, and in the exit code?
+      - How would you find out whether the CI failures are really about the runner?
+      - What do you put in a quarantine annotation, and how do you stop it from rotting?
+    rubric:
+      - Distinguishes verdict (exit code) from evidence (reports, traces)
+      - Sets CI policy deliberately - forbidOnly, a retry limit, workers or shards, a timeout
+      - Keeps the failing attempt's evidence and always uploads the report
+      - Treats flaky tests with a ticket, a fix and a dated quarantine rather than more retries
+      - Mentions pipeline hygiene such as pinned actions or secrets handling
+    solution: |
+      Strong answers give a method (evidence first, then policy, then a flaky process) instead of a list of settings.
+
+  - id: ci-summary-reporter-pw
+    type: coding
+    concept: pw-ci-reporters-and-evidence
+    skill: application
+    title: Write a summary reporter
+    prompt: |
+      Implement `SummaryReporter` (`Reporter` from `@playwright/test/reporter`): when the run ends, print one line per
+      test with its **final** outcome (`PASSED`, `FAILED`, `FLAKY`, `SKIPPED`), the title path and `(N attempts)` when it ran
+      more than once, then `SUMMARY passed=.. failed=.. flaky=.. skipped=..`. With the option `failOnFlaky`, return
+      `{ status: 'failed' }` from `onEnd` when a test was flaky.
+    project: playwright
+    files:
+      - exercises/ci/ci-summary-reporter.ts
+    test: tests/ci/ci-summary-reporter.spec.ts
+    command: npx playwright test tests/ci/ci-summary-reporter.spec.ts
+    hints:
+      - "Keep the root suite from `onBegin`; `suite.allTests()` lists every test once, not every attempt."
+      - "`test.outcome()` is the final result after retries; `test.results.length` is the number of attempts."
+      - "`test.titlePath()` begins with an empty root and the project name; drop those two."
+      - "`onEnd` may return `{ status: 'failed' }` to change the exit code."
+    modelAnswer: |
+      ```ts
+      onBegin(_config: FullConfig, suite: Suite): void {
+        this.suite = suite;
+      }
+
+      async onEnd(_result: FullResult): Promise<{ status: FullResult['status'] } | undefined> {
+        const counts = { expected: 0, unexpected: 0, flaky: 0, skipped: 0 };
+        for (const test of this.suite?.allTests() ?? []) {
+          const outcome = test.outcome();
+          counts[outcome] += 1;
+          const name = test.titlePath().slice(2).join(' > ');
+          const attempts = test.results.length > 1 ? ` (${test.results.length} attempts)` : '';
+          console.log(`${LABELS[outcome].padEnd(7)} ${name}${attempts}`);
+        }
+        console.log(`SUMMARY passed=${counts.expected} failed=${counts.unexpected} flaky=${counts.flaky} skipped=${counts.skipped}`);
+        return this.options.failOnFlaky && counts.flaky > 0 ? { status: 'failed' } : undefined;
+      }
+      ```
+    rubric:
+      - Every test in ci-summary-reporter.spec.ts passes
+      - Uses test.outcome() for the final result instead of counting onTestEnd calls
+      - Reports each test once, in file order
+      - Changes the run status through the return value of onEnd, and can say why a throw would not do it
+    solution: |
+      The tests run the real CLI on the demo suite with your file as the reporter, then compare the output line by line.
+      Reference: `solutions/ci/ci-summary-reporter.ts`.
+    followUp: |
+      Make the reporter also write the same lines to a file when an `outputFile` option is given. What changes about
+      `printsToStdio()`?
+
+  - id: ci-flaky-report-pw
+    type: coding
+    concept: pw-ci-reporters-and-evidence
+    skill: application
+    title: Read a JSON report
+    prompt: |
+      Implement `summariseReport(report, slowestCount)`: from a parsed Playwright JSON report return the sorted names of
+      the failed and flaky tests, the slowest N tests (summing every attempt's duration, slowest first, skipped tests
+      excluded), and the number of top-level `errors`.
+    project: playwright
+    files:
+      - exercises/ci/ci-flaky-report.ts
+    test: tests/ci/ci-flaky-report.spec.ts
+    command: npx playwright test tests/ci/ci-flaky-report.spec.ts
+    hints:
+      - "Walk `report.suites` recursively: a suite has `specs` and child `suites`; keep the titles on the way down."
+      - "Each spec has `tests` (one per project); each test has `status` and `results[].duration`."
+      - "`status` is 'expected', 'unexpected', 'flaky' or 'skipped' - 'unexpected' is a failed test."
+      - "Sort the slowest by duration descending, then by name, so ties are deterministic."
+    modelAnswer: |
+      ```ts
+      const walk = (suite: JsonSuite, path: string[]): void => {
+        const here = suite.title ? [...path, suite.title] : path;
+        for (const spec of suite.specs ?? []) {
+          for (const test of spec.tests ?? []) {
+            const project = test.projectName ? `[${test.projectName}] › ` : '';
+            const name = project + [...here, spec.title].join(' › ');
+            if (test.status === 'unexpected') failed.push(name);
+            if (test.status === 'flaky') flaky.push(name);
+            if (test.status !== 'skipped')
+              timed.push({ name, durationMs: (test.results ?? []).reduce((sum, r) => sum + (r.duration ?? 0), 0) });
+          }
+        }
+        for (const child of suite.suites ?? []) walk(child, here);
+      };
+      ```
+    rubric:
+      - Every test in ci-flaky-report.spec.ts passes
+      - Walks nested suites recursively and builds the full title path
+      - Treats the report as untyped input rather than trusting its shape
+      - Sums every attempt's duration and breaks ties by name
+      - Can explain why the top-level errors are counted separately from failed tests
+    solution: |
+      The spec uses a hand-built report with exact numbers and, as a last test, the JSON of a real run of the demo suite.
+      Reference: `solutions/ci/ci-flaky-report.ts`.
+    followUp: |
+      Add the quarantine annotations to the summary and fail when a quarantined test has no ticket and expiry date.
+
+  - id: ci-workflow-check-pw
+    type: coding
+    concept: pw-ci-run-policy
+    skill: application
+    title: Check a workflow with text rules
+    prompt: |
+      Implement `checkWorkflow(text)`: without a YAML library, return five findings in a fixed order - pinned actions,
+      browser dependencies, artifact upload that survives failures, retention days, and no secrets echoed. The exact
+      rules are in the comment at the top of the exercise file.
+    project: playwright
+    files:
+      - exercises/ci/ci-workflow-check.ts
+    test: tests/ci/ci-workflow-check.spec.ts
+    command: npx playwright test tests/ci/ci-workflow-check.spec.ts
+    hints:
+      - "Start with a helper that returns the non-blank, non-comment lines with their number and indentation."
+      - "A step starts at a line beginning with `- ` and lasts until the next line indented the same or less."
+      - "An upload needs `if: ${{ !cancelled() }}` only when its job also runs `playwright test` earlier."
+      - "A secret is fine only on a line shaped like `KEY: ${{ secrets.NAME }}`."
+    modelAnswer: |
+      ```ts
+      const unpinned: string[] = [];
+      for (const line of lines) {
+        const value = usesValue(line);
+        if (value === undefined || value.startsWith('./') || value.startsWith('docker://')) continue;
+        const at = value.lastIndexOf('@');
+        const ref = at > 0 ? value.slice(at + 1) : '';
+        if (ref === '' || FLOATING_REFS.has(ref.toLowerCase())) unpinned.push(`line ${line.no}: ${value}`);
+      }
+      // ... steps found by indentation, jobs found under `jobs:` ...
+      ```
+    rubric:
+      - Every test in ci-workflow-check.spec.ts passes
+      - Returns exactly five findings in the documented order, each naming the offending line or value
+      - Checks the condition on the upload step itself, not elsewhere in the file
+      - Documents what the text check cannot see - it is not a YAML parser
+    solution: |
+      The spec feeds it the three workflows from the Playwright docs and small mutations of them. Reference:
+      `solutions/ci/ci-workflow-check.ts`.
+    followUp: |
+      Which of the five rules would you not trust a text check to enforce, and what would you use instead?
+
+placement:
+  - id: place-global-timeout
+    type: mcq
+    concept: pw-ci-run-policy
+    skill: application
+    title: Why a global timeout
+    prompt: |
+      A suite slowly grows past the CI job's own time limit. What does `globalTimeout` change?
+    options:
+      - id: kill
+        text: "Nothing at all; the runner kills the job at its limit either way and nothing changes"
+        feedback: "The difference is who stops the run: a job killed mid-run writes no report."
+      - id: playwright-stops
+        text: "Playwright stops the run itself, so the reporters still write their reports"
+        feedback: "Correct. The docs: without it a run is killed mid-run and does not produce the report."
+      - id: per-test
+        text: "It sets how long each single test may take before it is marked as timed out"
+        feedback: "That is the test `timeout`; `globalTimeout` bounds the whole run."
+      - id: faster
+        text: "It makes the run faster by lowering the timeouts of every action in each test"
+        feedback: "It limits total time; it does not speed anything up."
+    correct: [playwright-stops]
+    solution: |
+      **Playwright stops itself, and the reporters still produce a report.** Keep any job-level limit comfortably above it.
+
+  - id: place-default-reporter
+    type: mcq
+    concept: pw-ci-reporters-and-evidence
+    skill: application
+    title: The default reporter
+    prompt: |
+      The config sets no `reporter`. What do you get on a laptop and on a runner with `CI` set?
+    options:
+      - id: both-list
+        text: "`list` in both places"
+        feedback: "On CI the default changes to the concise dot reporter."
+      - id: list-dot
+        text: "`list` locally and `dot` on CI"
+        feedback: "Correct, per the TestConfig docs; Run 1 showed `··×±·×F°` with CI=1."
+      - id: html-both
+        text: "`html` in both places"
+        feedback: "HTML is opt-in; it is not a default."
+      - id: dot-list
+        text: "`dot` locally and `list` on CI"
+        feedback: "Reversed: the long list is for people at a terminal."
+    correct: [list-dot]
+    solution: |
+      **`list` locally and `dot` when the CI variable is set.**
+
+  - id: place-shard-balance
+    type: mcq
+    concept: pw-ci-sharding-and-merge
+    skill: application
+    title: Uneven files
+    prompt: |
+      A suite has three spec files with 90, 5 and 5 tests and `fullyParallel` is not set. You run `--shard=x/3`. What do
+      you expect?
+    options:
+      - id: even
+        text: "Each shard runs 33 tests, because Playwright balances by test count"
+        feedback: "That needs fullyParallel; without it whole files go to shards."
+      - id: by-file
+        text: "Sharding is by file, so one shard gets the 90-test file and the others very little"
+        feedback: "Correct. The docs: without fullyParallel, whole files are assigned, so uneven files give uneven shards."
+      - id: error
+        text: "Playwright refuses to shard files of different sizes and exits with an error"
+        feedback: "It shards them; it just cannot balance them."
+      - id: random
+        text: "Tests are assigned to shards at random each time the suite is run"
+        feedback: "The split is deterministic for the same tests and options."
+    correct: [by-file]
+    solution: |
+      **Whole files are split, so the big file dominates one shard.** Set `fullyParallel: true` to split by test.
+
+recall:
+  - id: recall-ci-variable
+    concept: pw-ci-run-policy
+    prompt: What does Playwright itself do with the CI variable, and what do forbidOnly, retries and workers depend on?
+    answer: It picks the default reporter (dot on CI, list locally). The other settings change only because your config reads process.env.CI.
+  - id: recall-outcomes
+    concept: pw-ci-run-policy
+    prompt: Name the three outcomes with retries on, and which of them fails the build.
+    answer: Passed, flaky (failed then passed on a retry) and failed (failed every attempt). Only failed gives a non-zero exit code, unless you use --fail-on-flaky-tests.
+  - id: recall-empty-run
+    concept: pw-ci-run-policy
+    prompt: What is the exit code when no test matches the filter, and how do you change it?
+    answer: Non-zero (1 on 1.64.0, here). --pass-with-no-tests makes it succeed.
+  - id: recall-upload-if
+    concept: pw-ci-run-policy
+    prompt: Which condition makes the report upload run after failed tests?
+    answer: "`if: ${{ !cancelled() }}` on the upload step; the default only runs after success."
+  - id: recall-trace-modes
+    concept: pw-ci-reporters-and-evidence
+    prompt: Which attempt does on-first-retry keep, and which does retain-on-failure keep?
+    answer: on-first-retry keeps the first retry's trace. retain-on-failure records every run and keeps each failed attempt's trace, even when a later retry passes.
+  - id: recall-on-test-end
+    concept: pw-ci-reporters-and-evidence
+    prompt: Why is onTestEnd not enough to report a test's result in a custom reporter?
+    answer: It fires once per attempt. Use test.outcome() (expected, unexpected, flaky, skipped) and test.results for the final result.
+  - id: recall-shard-merge
+    concept: pw-ci-sharding-and-merge
+    prompt: List the pieces needed to merge sharded reports.
+    answer: "Blob reporter in each shard, a unique artefact name per shard uploaded with !cancelled(), fail-fast false, a merge job with needs and if !cancelled(), then npx playwright merge-reports --reporter html."
+  - id: recall-merge-exit
+    concept: pw-ci-sharding-and-merge
+    prompt: Which job's exit code decides the build of a sharded run?
+    answer: The shard jobs that ran playwright test. merge-reports exited 0 on a failed merged run in this lesson's run.
+
+next:
+  - playwright-visual-and-aria-snapshots
+  - ci-quality-gates
+

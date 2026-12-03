@@ -1,0 +1,1564 @@
+id: playwright-authentication-and-storage-state
+title: Authentication, storage state and test isolation
+subject: playwright
+module: playwright-at-scale
+level: intermediate
+estimatedMinutes: 95
+status: published
+summary: Log in once in a setup project and reuse the saved storage state - what it captures (cookies, localStorage, optionally IndexedDB) and what it does not (sessionStorage), one account per worker versus one per role, why isolated browser contexts still share one server-side session, stale state, secrets, and the logged-out path. Every output shown came from a real run against a fictional local portal.
+tags: [playwright, authentication, storage state, storageState, setup project, projects, dependencies, browser context, isolation, roles, parallel workers, sessionStorage, indexeddb, cookies, secrets, request fixture, payments, refunds, interview]
+
+environment: |
+  - **Tool:** Playwright Test 1.64.0 (`practice/playwright` pins it), TypeScript, Node 24, Google Chrome
+    158.0.8127.36 through `PW_CHANNEL=chrome`. Every run shown was made on **2 December 2026** on one Linux
+    machine; times in the output are "this machine, one run" and prove nothing about your suite.
+  - **Fictional target:** the SandPay Demo Shop has no login, so this lesson ships its own fixture server,
+    `practice/playwright/support/auth-server.mjs` - a "SandPay merchant portal" bound to **127.0.0.1 only**, with
+    five made-up accounts (two customers `mira` and `noor`, three merchant-admins `lena`, `ravi` and `sofia`),
+    three shops, four orders, a session cookie, a protected page and a refund API. Passwords exist only on that
+    server. No real service, credential or card number is involved. The saved logins are written under the OS
+    temp folder (`sandpay-auth-demo`) or Playwright's output folder, never into a tracked folder.
+  - **From the docs (Authentication guide, v1.64):** "Playwright executes tests in isolated environments called
+    browser contexts"; the guide recommends a `playwright/.auth` folder kept out of version control, a setup
+    project listed in the other projects' `dependencies`, and three strategies - one shared account, one account
+    per parallel worker, one login per role; "IndexedDB is not included in the snapshot by default"; "Playwright
+    does not provide API to persist session storage" (the guide then gives an `addInitScript` workaround);
+    "UI mode will not run the setup project by default"; "you need to delete the stored state when it expires".
+  - **From the API reference (v1.64, and the types that ship in `playwright-core` 1.64.0):**
+    `browserContext.storageState()` "contains current cookies, local storage snapshot, IndexedDB snapshot, origin
+    private file system snapshot and virtual WebAuthn credentials" with opt-in flags `indexedDB` (added v1.51),
+    `opfs` (v1.63) and `credentials` (v1.62) plus `path`; `browserContext.setStorageState()` was added in v1.59;
+    `testInfo.parallelIndex` is "between 0 and workers - 1", workers running at the same time have different
+    values, and a restarted worker keeps its `parallelIndex` but gets a new `workerIndex`; `testProject.outputDir`
+    "is cleaned at the start"; `--no-deps` "ignores all dependencies and teardowns".
+  - **Checked for real here (Playwright 1.64.0, Chrome 158):** a cookie saved by an API login is in
+    the state file with `httpOnly: true` and an `expires` time; a UI login adds the `localStorage` entry the page
+    wrote and nothing from `sessionStorage`; `storageState({ indexedDB: true })` adds the IndexedDB database and
+    the plain call does not; two contexts started from one state file hold the same session id and one server
+    session, so a sign-out in one ends the other; when the setup project fails, the dependent project's tests
+    are reported as "did not run"; and (observed, **not** spelled out in the guide) the built-in `request`
+    fixture starts from the project's `storageState` option just as `page` does.
+  - **Web platform:** [sessionStorage on MDN](https://developer.mozilla.org/en-US/docs/Web/API/Window/sessionStorage)
+    - "partitioned by both origin and browser tabs", kept "for the duration of the page session", and "closing
+    the tab/window ends the session and clears the data"; [Set-Cookie on MDN](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Set-Cookie)
+    - `HttpOnly`, `Max-Age` ("the number of seconds until the cookie expires").
+  - **Sources, as documented on 2 December 2026:**
+    - [Authentication](https://playwright.dev/docs/auth) - setup project, per-worker accounts, roles, API login,
+      session storage, "avoid authentication in some tests"
+    - [Global setup and teardown](https://playwright.dev/docs/test-global-setup-teardown) - project dependencies
+      versus `globalSetup`, `--no-deps`
+    - [Test projects](https://playwright.dev/docs/test-projects) and
+      [TestProject API](https://playwright.dev/docs/api/class-testproject) - `dependencies`, `outputDir`
+    - [BrowserContext API](https://playwright.dev/docs/api/class-browsercontext) - `storageState`,
+      `setStorageState`, `cookies`, `addInitScript`
+    - [TestOptions API](https://playwright.dev/docs/api/class-testoptions#test-options-storage-state) - the
+      `storageState` option and `test.use`
+    - [APIRequestContext API](https://playwright.dev/docs/api/class-apirequestcontext) and
+      [API testing](https://playwright.dev/docs/api-testing) - `request.storageState`, isolated versus shared
+      cookie storage
+    - [Parallelism](https://playwright.dev/docs/test-parallel) - workers, `parallelIndex`, "avoiding shared
+      state in parallel tests"
+    - [TestInfo API](https://playwright.dev/docs/api/class-testinfo) - `parallelIndex`, `workerIndex`
+
+prerequisites:
+  - playwright-fixtures-and-page-objects
+  - playwright-network-and-api
+  - sessions-cookies-and-tokens
+
+concepts:
+  - id: pw-auth-storage-state
+    name: Storage state and the setup project
+    summary: A storage-state file is a snapshot of one browser context - cookies and localStorage, IndexedDB only if asked, never sessionStorage. A setup project logs in once, saves it, and every dependent project's tests start signed in from that file.
+  - id: pw-auth-accounts-and-isolation
+    name: Accounts, roles and isolation
+    summary: Each test gets its own browser context, but contexts started from the same state share one server-side session and one account. Choose one account for read-only suites, one per worker when tests change account data, and one state per role when roles interact.
+  - id: pw-auth-stale-state-and-secrets
+    name: Stale state, secrets and the logged-out path
+    summary: A state file is a claim, not a fact - it can be missing, past its expiry or rejected by the server. Check it before trusting it, keep it out of git, and test the signed-out path with an empty storage state.
+
+objectives:
+  - Write a setup project that logs in once (through the API and through the form), saves the storage state, and make other projects depend on it.
+  - State what a storage-state file contains and what it does not - cookies, localStorage, optional IndexedDB, no sessionStorage - and apply the documented workaround when a login needs sessionStorage.
+  - Choose between one shared account, one account per worker and one state per role, and explain why two isolated contexts can still collide on the server.
+  - Build per-role fixtures that give a test a customer page and a merchant-admin page at once.
+  - Detect expired or rejected state and re-authenticate, keep state files out of version control, and test the logged-out path with an empty storage state.
+
+sections:
+  - id: intuition
+    kind: intuition
+    concepts: [pw-auth-storage-state, pw-auth-accounts-and-isolation]
+    title: The idea in plain language
+    body: |
+      A hotel does not check your passport every time you open your room door. You identify yourself once at
+      the front desk and get a **key card**. After that, every door just reads the card.
+
+      A browser test is the same. Typing a username and password in every test is like walking back to the
+      front desk before every door: slow, and one more place to go wrong. Playwright lets you do it once - a
+      **setup** step logs in and saves a **storage state** (the key card). Every test then opens a brand-new
+      browser context that already holds the card.
+
+      Three details make the analogy useful, and each one is a section of this lesson:
+
+      - **The card is a copy of what the browser holds.** It carries the cookies and the `localStorage` your
+        browser had. It does not carry what the page jotted on a notepad that vanishes when the tab closes
+        (`sessionStorage`), and IndexedDB only if you ask.
+      - **The hotel's computer decides whether the card still opens doors.** Copies of one card are all the same
+        guest as far as the server is concerned. Two tests holding copies of the merchant's card are *one
+        merchant* clicking Refund twice - and the second click is rejected, sometimes.
+      - **Cards expire.** A file that worked yesterday is a claim about the past, not a fact about now.
+
+  - id: what
+    kind: what
+    concepts: [pw-auth-storage-state, pw-auth-accounts-and-isolation, pw-auth-stale-state-and-secrets]
+    title: What the pieces are
+    body: |
+      **Storage state** is a JSON snapshot of one browser context (or one `APIRequestContext`):
+
+      | Part | In the state file? | How |
+      |---|---|---|
+      | Cookies (including `HttpOnly` ones) | yes | always |
+      | `localStorage`, per origin | yes | always |
+      | IndexedDB | **only if asked** | `storageState({ path, indexedDB: true })` (added v1.51) |
+      | Origin private file system | only if asked | `opfs: true` (v1.63) |
+      | Virtual passkeys (WebAuthn) | only if asked | `credentials: true` (v1.62) |
+      | `sessionStorage` | **no** - there is no API | replay it with `addInitScript` (below) |
+
+      **The API** (all from the v1.64 reference):
+
+      | Call | What it does |
+      |---|---|
+      | `await context.storageState({ path })` | save a browser context's state (it also *returns* the object) |
+      | `await request.storageState({ path })` | save an `APIRequestContext`'s state - after an API login |
+      | `browser.newContext({ storageState })` | a new context that starts with that state (a path or an object) |
+      | `use: { storageState: 'file.json' }` | the same, as a project option - every test's `context` and `page` start with it |
+      | `test.use({ storageState: { cookies: [], origins: [] } })` | reset the option for a file or `describe` - "avoid authentication in some tests" |
+      | `await context.setStorageState(state)` | replace an existing context's cookies, localStorage, IndexedDB... (added v1.59) |
+
+      **Project dependencies.** A **setup project** is an ordinary project whose tests are the logins:
+
+      ```ts
+      projects: [
+        { name: 'setup', testMatch: /.*\.setup\.ts/ },
+        { name: 'chromium', dependencies: ['setup'], use: { storageState: 'state.json' } },
+      ]
+      ```
+
+      "Project dependencies are a list of projects that need to run before the tests in another project run."
+      Because setup steps are regular tests, they appear in the report, record traces and can use fixtures -
+      which is why the docs recommend them over the older `globalSetup` file.
+
+      **Three account strategies** (the Authentication guide):
+
+      | Strategy | Use when | Do not use when |
+      |---|---|---|
+      | **Shared account** - one login, one file | "you can imagine all your tests running at the same time with the same account, without affecting each other" | tests change server-side state of that account |
+      | **One account per parallel worker** - a worker-scoped fixture logs in once per worker | tests modify shared server-side state | tests don't modify it (a shared account is simpler) |
+      | **One state per role** - admin file, user file | the suite has several roles, each account reusable | tests need a private account for each role too (combine with the previous row) |
+
+  - id: why
+    kind: why
+    concepts: [pw-auth-storage-state, pw-auth-accounts-and-isolation]
+    title: Why not log in inside every test?
+    body: |
+      - **Time and failure points.** A form login is several actions and a redirect. Repeated in 200 tests it
+        is 200 extra chances to hit a slow page, a rate limit or a password prompt - none of which the test was
+        about. A refund test should fail because refunds are broken.
+      - **Evidence.** One login test, run once, tells you "login works". Two hundred copies of it tell you the
+        same thing, expensively, and bury the refund failures.
+      - **Isolation without cost.** Playwright gives each test a fresh browser context, so no test sees another's
+        cookies. Storage state keeps that isolation and removes the login: a new context, pre-loaded.
+      - **Payments suites have roles.** A customer views orders, a merchant-admin issues refunds, an operator
+        sees everything. Each role is a login, and a test often needs two of them at once (the merchant refunds,
+        the customer sees the change).
+      - **Parallel runs punish shared accounts.** Reusing one merchant account is fine for reading pages and
+        dangerous for refunds: see the [partial refunds](#/lesson/partial-refunds-and-invariants) rules - a
+        second refund of an already-refunded order is *correctly* rejected, so a suite that races for the same
+        order fails for a good reason, intermittently.
+
+  - id: internals
+    kind: internals
+    concepts: [pw-auth-storage-state, pw-auth-accounts-and-isolation]
+    title: How it works underneath
+    body: |
+      **What the login produces.** The portal's `POST /api/login` answers with a `Set-Cookie` header; the
+      session itself lives in the *server's* memory, and the cookie is only its id:
+
+      ```text
+      Set-Cookie: sp_session=e7e9...; Path=/; HttpOnly; SameSite=Lax; Max-Age=3600
+      ```
+
+      (the id is shortened in the output further down). When Playwright saves the context's state it writes
+      what the browser's cookie jar holds - the name, the value, the `domain`, an `expires` time worked out
+      from `Max-Age`, and the `httpOnly` and `sameSite` flags - and, for each origin, the `localStorage` items.
+
+      **What a test gets.** The built-in `context` fixture is `browser.newContext({ ...options })` for each
+      test, and `storageState` is one of those options. So "every test starts signed in" means: a new, empty
+      context is created, the file's cookies and localStorage are put into it, and *then* the test runs. Nothing
+      from a previous test's context is there, which is the isolation the docs promise. (Observed on 1.64.0:
+      the built-in `request` fixture is built from the same `storageState` option, so it starts signed in too.)
+
+      **Where isolation stops.** A context isolates the **browser's** storage. It cannot isolate the
+      **server's**: every context started from one file sends the same session id and the server sees the same
+      session and the same account. The tests below prove it - two contexts, one session, and signing out in
+      one ends the other.
+
+      **Workers.** Tests run in worker processes that "cannot communicate"; one worker runs many tests one
+      after another. `testInfo.parallelIndex` is "between 0 and workers - 1" and workers running at the same time
+      have different values - so it is the right key for "one account per worker". A worker that is restarted
+      after a failure keeps its `parallelIndex` (and so its account) but gets a new `workerIndex`.
+
+      **Setup ordering.** With `dependencies`, Playwright runs the setup project first; if it fails, the
+      dependent project's tests are not run at all (shown below: "2 did not run"). With `--no-deps` the
+      dependencies are skipped - so the saved file is used as it is, fresh or not.
+
+  - id: when
+    kind: when
+    concepts: [pw-auth-storage-state, pw-auth-accounts-and-isolation, pw-auth-stale-state-and-secrets]
+    title: When to use which approach
+    body: |
+      | Situation | Use |
+      |---|---|
+      | Read-only checks (order list, receipt page) for one role | shared account, project-level `storageState` |
+      | Tests refund, edit settings or change an account's data in parallel | one account **per worker** (worker-scoped fixture keyed on `parallelIndex`), or tests that create their own orders |
+      | Customer and merchant-admin both appear in one test | two contexts, each from its own role file, as fixtures (`customerPage`, `merchantPage`) |
+      | The login endpoint has an API | log in with `request`, save `request.storageState()` - no browser needed |
+      | You are testing the sign-in form itself | a real form login, in *one* test (or the setup test) - not in all of them |
+      | You are testing what a signed-out visitor gets | `test.use({ storageState: { cookies: [], origins: [] } })` |
+      | The token lives in IndexedDB (for example a Firebase-style login) | `storageState({ indexedDB: true })` |
+      | The login also writes `sessionStorage` | the `addInitScript` workaround, or log in per test for that flow |
+      | State must survive between runs on a developer machine | keep the file, **check it is still good**, and delete it when it expires |
+      | State need not survive between runs | write it under `testProject.outputDir`, which is cleaned before every run |
+
+      It does **not** replace: a login-flow test (the form still needs its own tests), tests of session expiry
+      and sign-out, authorisation tests (does a customer get 403 on refund? - that needs the customer's state,
+      not the merchant's), or security tests of the login endpoint.
+
+  - id: visual
+    kind: visual
+    concepts: [pw-auth-storage-state, pw-auth-accounts-and-isolation]
+    title: "Diagrams: setup once, copies per test, one session on the server"
+    body: |
+      ```mermaid
+      flowchart LR
+          S["setup project - logs in once per role"] --> F1["customer.json - cookie and localStorage"]
+          S --> F2["merchant.json - cookie"]
+          F1 --> T1["customer project - every test gets a new context from customer.json"]
+          F2 --> T2["merchant project - every test gets a new context from merchant.json"]
+      ```
+
+      The files are written once; every test only *reads* one. Nothing a test does in its context flows back
+      into the file.
+
+      ```mermaid
+      flowchart LR
+          subgraph BR["Browser side - isolated"]
+              A["context A - own cookie jar and localStorage"]
+              B["context B - own cookie jar and localStorage"]
+          end
+          A -->|"cookie sp_session = same value"| SV["server - ONE session, ONE merchant account"]
+          B -->|"cookie sp_session = same value"| SV
+      ```
+
+      What to notice: isolation is real on the left and absent on the right. Two tests that start from the same
+      file are two tabs of the same person - their refunds, settings changes and sign-outs all hit one account.
+
+  - id: auth-code
+    kind: code
+    concepts: [pw-auth-storage-state]
+    title: "Code: the setup project, the config and the real output"
+    collapsed: true
+    body: |
+      These are the real files in `practice/playwright/support/` (`auth-demo.config.ts`, `auth-demo.setup.ts`,
+      `auth-demo-paths.ts`), trimmed to the lines that matter. Start the portal by hand with
+      `node support/auth-server.mjs 4321`, or let the config's `webServer` do it.
+
+      ```ts
+      // auth-demo-paths.ts - the OS temp folder, never a tracked folder
+      import { tmpdir } from 'node:os';
+      import { join } from 'node:path';
+      export const AUTH_DIR = join(tmpdir(), 'sandpay-auth-demo');
+      export const CUSTOMER_STATE = join(AUTH_DIR, 'customer.json');
+      export const MERCHANT_STATE = join(AUTH_DIR, 'merchant.json');
+      ```
+
+      ```ts
+      // auth-demo.setup.ts
+      import { expect, test as setup } from '@playwright/test';
+      import { mkdirSync } from 'node:fs';
+      import { AUTH_DIR, CUSTOMER_STATE, MERCHANT_STATE } from './auth-demo-paths';
+      import { ACCOUNTS } from './auth-server.mjs';
+
+      setup.beforeAll(() => mkdirSync(AUTH_DIR, { recursive: true }));
+
+      // one login through the real form: the one place the form itself is exercised
+      setup('sign in as the customer through the form', async ({ page }) => {
+        await page.goto('/login.html');
+        await page.getByLabel('Username').fill('mira');
+        await page.getByLabel('Password').fill(ACCOUNTS.mira!.password);
+        await page.getByRole('button', { name: 'Sign in' }).click();
+        await expect(page.getByTestId('who')).toHaveText('mira (customer)');
+        await page.context().storageState({ path: CUSTOMER_STATE });
+      });
+
+      // one login through the API: no browser needed
+      setup('sign in as the merchant through the API', async ({ request }) => {
+        const response = await request.post('/api/login', {
+          data: { username: 'lena', password: ACCOUNTS.lena!.password },
+        });
+        expect(response.ok()).toBe(true);
+        await request.storageState({ path: MERCHANT_STATE });
+      });
+      ```
+
+      ```ts
+      // auth-demo.config.ts (projects and webServer)
+      projects: [
+        { name: 'setup', testMatch: /auth-demo\.setup\.ts/ },
+        {
+          name: 'customer',
+          testMatch: /auth-demo-customer\.spec\.ts/,
+          use: { ...device, storageState: CUSTOMER_STATE },
+          dependencies: ['setup'],
+        },
+        {
+          name: 'merchant',
+          testMatch: /auth-demo-merchant\.spec\.ts/,
+          use: { ...device, storageState: MERCHANT_STATE },
+          dependencies: ['setup'],
+        },
+        // no shared file: every worker logs in as its own merchant
+        { name: 'per-worker', testMatch: /auth-demo-per-worker\.spec\.ts/, use: device },
+      ],
+      webServer: {
+        command: `node auth-server.mjs ${port}`,
+        cwd: fileURLToPath(new URL('.', import.meta.url)),
+        url: `http://127.0.0.1:${port}/healthz`,
+        reuseExistingServer: !process.env.CI,
+      },
+      ```
+
+      A test in the `customer` project contains no login at all:
+
+      ```ts
+      test('the customer starts signed in and sees only their own orders', async ({ page }) => {
+        await page.goto('/account.html');
+        await expect(page.getByTestId('who')).toHaveText('mira (customer)');
+        await expect(page.getByTestId('prefs')).toHaveText('compact'); // localStorage came with the state
+        await expect(page.getByTestId('tab-token')).toHaveText('missing'); // sessionStorage did not
+        await expect(page.getByTestId('order-H-1001')).toBeVisible();
+        await expect(page.getByTestId('order-D-2001')).toHaveCount(0);
+      });
+      ```
+
+      **Run 1 - the whole demo project** (`npx playwright test -c support/auth-demo.config.ts --workers=2`,
+      2 December 2026, Playwright 1.64.0, Chrome 158; times are this machine, one run):
+
+      ```text
+      Running 8 tests using 2 workers
+
+        ✓  1 [setup] › support/auth-demo.setup.ts:19:1 › sign in as the merchant through the API (78ms)
+        ✓  2 [setup] › support/auth-demo.setup.ts:9:1 › sign in as the customer through the form (382ms)
+        ✓  3 [per-worker] › support/auth-demo-per-worker.spec.ts:8:3 › first test: a partial refund changes only this worker's shop (450ms)
+        ✓  4 [per-worker] › support/auth-demo-per-worker.spec.ts:8:3 › second test: a partial refund changes only this worker's shop (427ms)
+        ✓  6 [customer] › support/auth-demo-customer.spec.ts:16:3 › the logged-out path › without a session the protected page redirects to sign-in (548ms)
+        ✓  5 [customer] › support/auth-demo-customer.spec.ts:4:1 › the customer starts signed in and sees only their own orders (903ms)
+        ✓  7 [merchant] › support/auth-demo-merchant.spec.ts:3:1 › the merchant-admin starts signed in and can refund (767ms)
+        ✓  8 [merchant] › support/auth-demo-merchant.spec.ts:11:1 › a second test in the project starts signed in too, from the same file (536ms)
+
+        8 passed (8.7s)
+      ```
+
+      Both setup tests ran first; the `per-worker` project has no dependency and no shared file.
+
+      **What the state files contain.** This command prints them with the session id shortened and `expires`
+      turned into a date (the raw value is a Unix time in seconds), so nothing secret or noisy is shown:
+
+      ```bash
+      for f in merchant customer; do
+        node -e "const s=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8'));
+          for(const c of s.cookies){c.value=c.value.slice(0,4)+'...';c.expires=new Date(c.expires*1000).toISOString().slice(0,16)+'Z'}
+          console.log(JSON.stringify(s))" /tmp/sandpay-auth-demo/$f.json
+      done
+      ```
+
+      ```text
+      {"cookies":[{"name":"sp_session","value":"8863...","domain":"127.0.0.1","path":"/","expires":"2026-12-02T10:13Z","httpOnly":true,"secure":false,"sameSite":"Lax"}],"origins":[]}
+      {"cookies":[{"name":"sp_session","value":"bd89...","domain":"127.0.0.1","path":"/","expires":"2026-12-02T10:13Z","httpOnly":true,"secure":false,"sameSite":"Lax"}],"origins":[{"origin":"http://127.0.0.1:4321","localStorage":[{"name":"sandpay.prefs","value":"{\"density\":\"compact\"}"}]}]}
+      ```
+
+      The first line is the merchant (API login): a cookie, no origins. The second is the customer (form
+      login): the same cookie plus the `localStorage` item the sign-in page wrote - and no trace of the
+      `sessionStorage` tab token the page also wrote.
+
+  - id: line-by-line
+    kind: line-by-line
+    concepts: [pw-auth-storage-state, pw-auth-stale-state-and-secrets]
+    title: Why the important lines are written that way
+    body: |
+      | Line | Why |
+      |---|---|
+      | `{ name: 'setup', testMatch: /auth-demo\.setup\.ts/ }` | the setup project matches only the setup file; the other projects' `testMatch` never picks it up, and it picks up none of theirs |
+      | `dependencies: ['setup']` | makes the logins run first, once, and puts them in the report with traces. Without it the state files might not exist when a test starts |
+      | `use: { storageState: CUSTOMER_STATE }` | the file is read when each test's context is created; the test body needs no login code |
+      | `await expect(page.getByTestId('who')).toHaveText(...)` **before** `storageState({ path })` | the form login is asynchronous: a `fetch`, then a redirect. Saving immediately after the click can capture a context that has no cookie yet. The docs say "wait until the page receives the cookies" - wait for something the *signed-in* page shows |
+      | `expect(response.ok()).toBe(true)` before `request.storageState` | a wrong password must fail **here**, with its own name, not as forty "redirected to login" failures later |
+      | `AUTH_DIR = join(tmpdir(), ...)` | the state grants access as that account; it belongs in a temp or output folder, not in a tracked one |
+      | `setup.beforeAll(() => mkdirSync(...))` | `storageState({ path })` needs the folder to exist |
+      | `reuseExistingServer: !process.env.CI` | locally a server you started yourself is reused - its old sessions too. In CI always start a fresh one |
+      | `await page.context().storageState(...)` (not `page.storageState`) | state belongs to the **context**, which owns the cookie jar and storage |
+
+  - id: steps
+    kind: steps
+    concepts: [pw-auth-storage-state, pw-auth-accounts-and-isolation, pw-auth-stale-state-and-secrets]
+    title: "Steps: add authentication to a suite"
+    body: |
+      1. **Decide where the files live** and make sure that place is not tracked. Playwright's guide uses
+         `playwright/.auth` plus a `.gitignore` line; a temp folder or `testProject.outputDir` also works and
+         cleans itself.
+      2. **Write the login as a test** in `*.setup.ts`: log in (API if there is one, form if you must), then
+         *wait for proof you are signed in*, then `storageState({ path })`.
+      3. **Add the setup project** with a `testMatch` for the setup file, and put its name in the
+         `dependencies` of every project that needs the login.
+      4. **Point the projects at the files** with `use: { storageState }`, one file per role.
+      5. **Delete the logins from the tests.** Run them: a test that still passes after you removed its login
+         was not using it - and one that fails was.
+      6. **Decide which tests change the account's data.** If tests that change it run in parallel on one
+         account, give each worker its own account (a worker-scoped fixture keyed on `parallelIndex`) or have
+         each test create its own data.
+      7. **Test the logged-out path** once with `test.use({ storageState: { cookies: [], origins: [] } })`.
+      8. **Handle expiry:** decide what happens when the file is old (see the helper below), and remember UI
+         mode does not run the setup project unless you enable it.
+      9. **Check the secrets:** `git status` must not show a state file, and CI passes passwords through the
+         pipeline's secret store, not through the repository.
+
+  - id: sessionstorage
+    kind: internals
+    concepts: [pw-auth-storage-state]
+    title: What storage state does NOT capture
+    body: |
+      The guide's own words: "Reusing authenticated state covers cookies, local storage, IndexedDB and passkey
+      (WebAuthn) based authentication. Rarely, session storage is used for storing information associated with
+      the signed-in state. Session storage is specific to a particular domain and is not persisted across page
+      loads. Playwright does not provide API to persist session storage, but the following snippet can be used
+      to save/load session storage."
+
+      MDN explains why: `sessionStorage` is "partitioned by both origin and browser tabs", exists "for the
+      duration of the page session", and "closing the tab/window ends the session and clears the data". It is
+      per-tab by design - a context-level snapshot has no tab to attach it to.
+
+      The portal's sign-in page deliberately writes one such item (`sandpay.tab`). This test (a real file,
+      `tests/auth/auth-storage-state.spec.ts`) proves the gap and applies the docs' workaround:
+
+      ```ts
+      const sessionStorageJson = await page.evaluate(() => JSON.stringify(sessionStorage));
+      await first.storageState({ path: file });
+      // ...
+      expect(readFileSync(file, 'utf8')).not.toContain('sandpay.tab');
+
+      // a new context from the file: signed in, but the tab token is gone
+      await expect(plain.getByTestId('tab-token')).toHaveText('missing');
+
+      // the workaround from the docs: replay sessionStorage with an init script, for this origin only
+      await third.addInitScript(
+        ([origin, entries]) => {
+          if (window.location.origin === origin) {
+            for (const [key, value] of Object.entries(JSON.parse(entries) as Record<string, string>)) {
+              window.sessionStorage.setItem(key, value);
+            }
+          }
+        },
+        [authServer.url, sessionStorageJson] as const,
+      );
+      await expect(restored.getByTestId('tab-token')).toHaveText(/^tab-/);
+      ```
+
+      The init script runs before the page's own scripts on every navigation, so the page finds its item. The
+      origin check keeps it from writing the item into other sites' pages.
+
+      **IndexedDB** works the other way round: it *can* be saved, but only on request. The same spec writes a
+      record into an IndexedDB database named `sandpay-session`, then saves twice -
+      `context.storageState({ path: plain })` and `context.storageState({ path: withIdb, indexedDB: true })` -
+      and checks that only the second file mentions the database. If your app keeps its tokens there (the
+      guide names Firebase Authentication as the example), loading a state saved without the flag gives a
+      signed-out page and no error.
+
+      This run of the whole file, with the plain command, 2 December 2026:
+
+      ```text
+      Running 8 tests using 1 worker
+
+        ✓  1 ... › the logged-out path: an empty storage state gets the sign-in page (595ms)
+        ✓  2 ... › test.use() on a group › a group reset with test.use() has no cookie, so it gets the sign-in page (312ms)
+        ✓  3 ... › two contexts from one state file share the SERVER session, not the browser state (1.1s)
+        ✓  4 ... › two tests sharing one merchant account and one order: exactly one refund wins (187ms)
+        ✓  5 ... › one account per worker: each refunds its own order, both succeed (211ms)
+        ✓  6 ... › sessionStorage is not in the saved state; an init script puts it back (1.8s)
+        ✓  7 ... › IndexedDB is in the saved state only when asked for (395ms)
+        ✓  8 ... › a project-level storageState › reaches the page and the request fixture alike (343ms)
+
+        8 passed (6.8s)
+      ```
+
+      (Each line is shortened to the test titles for the page; the real run prints the full file path and line.)
+
+  - id: isolation-and-roles
+    kind: internals
+    concepts: [pw-auth-accounts-and-isolation]
+    title: Isolation, accounts and roles
+    body: |
+      **Browser state is isolated; server state is not.** The third test in the run above starts two contexts
+      from one saved file. It sets `localStorage.draft` in context A and finds `null` in context B - browser
+      isolation works. It then reads the `sp_session` cookie of both: the same value, one `logins: 1`, one
+      active session on the server. When A signs out the server deletes that session, and B - which did nothing
+      - is signed out as well.
+
+      **Shared account, shared data.** The next test makes this concrete for payments. Two "tests" each open a
+      context from the same merchant file and ask to refund the whole of order `H-1001`:
+
+      ```ts
+      const statuses = await Promise.all([refundInNewContext(), refundInNewContext()]);
+      expect(statuses.sort()).toEqual([200, 409]); // which one wins is a race; that exactly one does is not
+      expect(authServer.stats().refunds).toBe(1);
+      ```
+
+      One request wins (200); the other gets `409 more than the remaining amount`. The portal behaves
+      correctly - you cannot refund an order twice. The *suite* is what is wrong: two tests assumed they owned
+      the order. Which test is the loser changes from run to run, which is exactly what "flaky" looks like.
+
+      **One account per worker** removes the collision because the accounts have different data. The portal
+      has three merchant-admins with three shops; the docs' pattern uses `testInfo.parallelIndex` to pick
+      one. This is the real fixture from `support/auth-demo-per-worker.ts`:
+
+      ```ts
+      export const test = base.extend<{ account: string }, { workerStorageState: string }>({
+        // every test in this worker uses this worker's file
+        storageState: ({ workerStorageState }, use) => use(workerStorageState),
+        account: ({}, use) => use(MERCHANTS[test.info().parallelIndex % MERCHANTS.length]!),
+        workerStorageState: [
+          async ({ playwright }, use, workerInfo) => {
+            const id = workerInfo.parallelIndex; // unique among workers running at the same time
+            const file = resolve(workerInfo.project.outputDir, `.auth/${id}.json`);
+            if (!existsSync(file)) {
+              const name = MERCHANTS[id % MERCHANTS.length]!;
+              mkdirSync(dirname(file), { recursive: true });
+              // a new, isolated request context: start from NO state
+              const context = await playwright.request.newContext({
+                baseURL: workerInfo.project.use.baseURL, storageState: undefined,
+              });
+              await context.post('/api/login', { data: { username: name, password: ACCOUNTS[name]!.password } });
+              await context.storageState({ path: file });
+              await context.dispose();
+            }
+            await use(file);
+          },
+          { scope: 'worker' },
+        ],
+      });
+      ```
+
+      The `storageState: undefined` is the docs' "make sure we authenticate in a clean environment" line, and it
+      matters: on 1.64.0 the built-in `request` fixture starts from the project's `storageState` option (the
+      last test in the run above shows it), so a login made with it from a project that already has a file would
+      start already carrying an old cookie.
+
+      **One state per role** is the other axis. A test about a refund needs the customer *and* the merchant:
+
+      ```ts
+      roleStates: [
+        async ({ roleServer }, use, workerInfo) => {
+          const folder = join(workerInfo.project.outputDir, '.auth');
+          const file = (role: Role) => join(folder, `${workerInfo.workerIndex}-${role}.json`);
+          const states = { customer: file('customer'), 'merchant-admin': file('merchant-admin') };
+          await saveRoleState(roleServer.url, 'customer', states.customer);
+          await saveRoleState(roleServer.url, 'merchant-admin', states['merchant-admin']);
+          await use(states);
+        },
+        { scope: 'worker' },
+      ],
+      customerPage: async ({ browser, roleServer, roleStates }, use) => {
+        const context = await browser.newContext({ baseURL: roleServer.url, storageState: roleStates.customer });
+        await use(await context.newPage());
+        await context.close();
+      },
+      ```
+
+      Two things to notice. The login is **worker-scoped** (once per role per worker); the page is
+      **test-scoped** (a new context per test). That gives isolation *and* one login. And a test that asks for
+      both `customerPage` and `merchantPage` gets two contexts with two different cookies - the closest a test
+      can get to two people using the product. This is exercise `role-test.ts` below.
+
+  - id: stale-state
+    kind: internals
+    concepts: [pw-auth-stale-state-and-secrets]
+    title: Stale state, and a state you can trust
+    body: |
+      A state file records a login that happened. Whether it still works is a separate question, answered by
+      three different parties:
+
+      - **the file** - missing, unreadable (a crashed run left half a file), or its cookie's `expires` is in the
+        past;
+      - **the clock** - sessions have a lifetime (`Max-Age=3600` in the portal, one hour);
+      - **the server** - it can end a session at any time: a sign-out elsewhere, a restart that cleared the
+        session store, a password change, an admin revoking access. The file does not change when that happens.
+
+      The guide's sentence for the last one is short: "you need to delete the stored state when it expires".
+      Here is what a stale state looks like. Run 1 above left both files in the temp folder. Now start a *new*
+      portal (the `webServer` does, because none is running - its session store is empty) and run only the
+      customer project with `--no-deps`, which skips the setup project:
+
+      ```bash
+      npx playwright test -c support/auth-demo.config.ts --project=customer --no-deps
+      ```
+
+      ```text
+      Running 2 tests using 2 workers
+
+        ✓  1 [customer] › support/auth-demo-customer.spec.ts:16:3 › the logged-out path › without a session the protected page redirects to sign-in (466ms)
+        ✘  2 [customer] › support/auth-demo-customer.spec.ts:4:1 › the customer starts signed in and sees only their own orders (5.7s)
+
+          Error: expect(locator).toHaveText(expected) failed
+
+          Locator: getByTestId('who')
+          Expected: "mira (customer)"
+          Timeout: 5000ms
+          Error: element(s) not found
+      ```
+
+      The file is intact and its cookie is unexpired - and the test fails, because the server has never heard of
+      that session id and answered `/account.html` with a redirect to the sign-in page. The error says "element
+      not found", which points at the page object, not at authentication. Without `--no-deps`, the same command
+      logs in again first and passes (4 passed, 4.6 s, same day).
+
+      When the **setup** project itself fails, the cure must not be hidden. A three-line probe (a setup test
+      that throws `login failed for mira: HTTP 401`, and two dependent tests) gives:
+
+      ```text
+      Running 3 tests using 1 worker
+
+        ✘  1 [setup] › tmp-auth-probe/p.setup.ts:2:1 › log in (6ms)
+
+        1) [setup] › tmp-auth-probe/p.setup.ts:2:1 › log in
+          Error: login failed for mira: HTTP 401
+
+        1 failed
+          [setup] › tmp-auth-probe/p.setup.ts:2:1 › log in
+        2 did not run
+      ```
+
+      One red setup test with a clear name, and the dependent tests did not run - rather than two tests failing
+      for a reason that is not theirs. That is the main reason to throw a clear error in a login helper.
+
+      **A helper that checks before trusting.** This is the reference solution of exercise `fresh-state.ts`: it
+      reuses a file only after three checks, from the cheapest to the one only the server can answer.
+
+      ```mermaid
+      flowchart TD
+          A["ensureFreshState called"] --> B{"file exists and parses?"}
+          B -->|no| L["log in and save - refreshed"]
+          B -->|yes| C{"session cookie not past its expires?"}
+          C -->|no| L
+          C -->|yes| D{"server accepts it - GET /api/me is 200?"}
+          D -->|no| L
+          D -->|yes| R["reused"]
+      ```
+
+      ```ts
+      export async function ensureFreshState(baseURL: string, account: Account, statePath: string): Promise<StateOutcome> {
+        if (sessionCookieStillValid(statePath) && (await serverAccepts(baseURL, statePath))) return 'reused';
+
+        const context = await request.newContext({ baseURL });
+        try {
+          const response = await context.post('/api/login', { data: account });
+          if (!response.ok()) throw new Error(`login failed for ${account.username}: HTTP ${response.status()}`);
+          mkdirSync(dirname(statePath), { recursive: true });
+          await context.storageState({ path: statePath });
+          return 'refreshed';
+        } finally {
+          await context.dispose();
+        }
+      }
+      ```
+
+      Each check catches something the others cannot: the expiry check works with no network, the server check
+      catches a session that is "valid" on disk and dead on the server, and the fall-through to a fresh login
+      also repairs a corrupt file.
+
+      **Secrets.** The docs call the state file dangerous: "The browser state file may contain sensitive cookies
+      and headers that could be used to impersonate you or your test account. We strongly discourage checking
+      them into private or public repositories." A merchant-admin state file *is* a merchant-admin session: it
+      can issue refunds until it expires. Treat it like a password.
+
+  - id: example
+    kind: example
+    concepts: [pw-auth-accounts-and-isolation, pw-auth-stale-state-and-secrets]
+    title: "Real-world example: the refund tests that failed one run in a few"
+    body: |
+      *An illustrative composite, not a report about a real company.* A payments team's merchant-portal suite
+      had a setup project, one `merchant.json`, and six refund tests that ran in parallel on four workers.
+      Each test opened the orders page and refunded the first order in the list - signed in, per the docs, as
+      "one shared account". Locally, with one worker, everything passed. In CI the suite failed now and then, on
+      different tests each time, with "Refund rejected: more than the remaining amount" or with an order whose
+      status was already REFUNDED before the test clicked anything.
+
+      **Evidence.** Retrying the failed test alone passed. The failing tests were never the same; the order
+      ids were; the portal's audit log showed two refund requests for the same order a few milliseconds apart,
+      both from the one merchant account. Nothing was wrong with the refund code.
+
+      **Root cause.** Six tests, one account, one list - "the first order" was a shared resource. A shared
+      account is only correct when "all your tests running at the same time with the same account" cannot
+      "affect each other". Refunds affect each other.
+
+      **Fix options, in order of preference.**
+      1. Each test creates its own order through the API and refunds *that* one - no shared data at all.
+      2. One merchant account per worker, each with its own shop and orders (as in
+         `auth-demo-per-worker.ts`), when creating orders per test is too slow.
+      3. Run the refund file serially in one worker (`mode: 'serial'`) - correct but slow, and it hides the
+         design problem.
+
+      **What a tester checks afterwards.** Run the file with `--repeat-each` and several workers; confirm the
+      failures are gone; assert on the order's own state ("this order is REFUNDED") rather than on a shared
+      list; and keep one separate test that *deliberately* sends a second refund and expects the rejection -
+      the portal's behaviour was right all along. Related: [idempotency keys](#/lesson/idempotency-keys) and
+      [parallel runs and thread safety](#/lesson/parallel-runs-and-thread-safety).
+
+  - id: tests
+    kind: tests
+    concepts: [pw-auth-storage-state, pw-auth-accounts-and-isolation, pw-auth-stale-state-and-secrets]
+    title: "Tests: what to check about authentication itself"
+    body: |
+      | Case | Check | Expected | Evidence |
+      |---|---|---|---|
+      | Setup works | run only the setup project | the state file has the session cookie (and the localStorage the page set) | the file's contents, with values shortened |
+      | Dependent tests start signed in | first test of each project | the page shows the signed-in identity and role | the `who` text, trace |
+      | Wrong password in setup | run setup with a bad password | setup fails with a named error; dependents "did not run" | the run summary |
+      | Roles are different | a customer opens a refund API call | `403` for the customer, `200` for the merchant-admin | status codes |
+      | Contexts are isolated | set `localStorage` in one context | not visible in another context | the two reads |
+      | Server session is shared | sign out in one context started from the same file | the other is signed out too | URL after reload |
+      | Logged-out path | `test.use({ storageState: { cookies: [], origins: [] } })`, open a protected page | redirect to sign-in, no protected data | URL and heading |
+      | Stale state | run with `--no-deps` against a server that forgot the session | fails - and your helper re-authenticates instead | before and after login count |
+      | Expired cookie | edit `expires` in the file to a past time | helper logs in again, does not reuse | `refreshed` and the login counter |
+      | Secrets | `git status` after a run | no state file listed | the output |
+
+      Negative cases matter most for payments: a suite that only ever tests as an all-powerful account will
+      never notice that a customer can call the refund endpoint.
+
+  - id: mistakes
+    kind: mistakes
+    concepts: [pw-auth-storage-state, pw-auth-accounts-and-isolation, pw-auth-stale-state-and-secrets]
+    title: Common mistakes and how to debug them
+    body: |
+      | Mistake | Symptom | Fix |
+      |---|---|---|
+      | Saving the state before the login has finished | state file with no cookie; every test "redirected to sign-in" | wait for something only the signed-in page shows, then save |
+      | One shared account for tests that change its data | different tests fail on each run; "already refunded" | one account per worker, or per-test data |
+      | Believing contexts isolate the account | a sign-out or refund in one test affects another | contexts isolate browser storage only; the server session is shared |
+      | Expecting `sessionStorage` in the state | signed in but the page is half-initialised | replay it with `addInitScript`, or avoid depending on it |
+      | Forgetting `indexedDB: true` | state loads without error, the app shows signed out | save with `indexedDB: true` when tokens live there |
+      | Trusting an old state file | tests fail with "element not found" on the first page | check the file's expiry and ask the server (`/api/me`), or re-run setup |
+      | Using `--no-deps` out of habit | passes today, fails tomorrow | `--no-deps` skips the logins; use it only when you know the file is good |
+      | Assuming UI mode runs the setup project | stale state in UI mode | "UI mode will not run the setup project by default" - enable it in the filters, run it, disable it |
+      | Checking the file in | an account's cookies in the repository history | add the folder to `.gitignore`, rotate the account's sessions, use a temp or output folder |
+      | Logging in with `request` from a project that already has a state | the "fresh" login carries the old cookie | pass `storageState: undefined` to a new request context |
+
+      **A debugging method for "the test is redirected to the sign-in page":**
+      1. Open the trace (or print `await context.cookies()`): is `sp_session` there?
+      2. If not, the state file did not load or has no cookie - check the path and `testMatch`.
+      3. If it is there, ask the server: `GET /api/me` with that state. A 401 means the session is dead.
+      4. Check the cookie's `expires` against the clock and the server's lifetime.
+      5. Re-run the setup project, then the test. If it passes, the cause was stale state - and the helper
+         that checks before trusting is the fix.
+
+  - id: tradeoffs
+    kind: tradeoffs
+    concepts: [pw-auth-storage-state, pw-auth-accounts-and-isolation, pw-auth-stale-state-and-secrets]
+    title: Trade-offs and alternatives
+    body: |
+      | Choice | Gains | Costs |
+      |---|---|---|
+      | Setup project vs `globalSetup` file | per the docs: appears in the HTML report, traces, fixtures, retries, config options like `headless` | one more project in the config |
+      | API login vs form login | faster, no browser, fewer failure points | not the real sign-in path - keep one form test; needs an API that issues the same session |
+      | One shared account | one login, one file, simple | any test that changes the account's data can collide |
+      | One account per worker | no collisions from parallel tests | you must provision accounts (and clean them), and parallelIndex-to-account must stay unique |
+      | One state per role | models real roles; two roles in one test | more files and more logins in setup |
+      | Login in a fixture per test | no file, no staleness | the cost of a login in every test returns |
+      | Keep the file between runs | fast local re-runs | staleness, secrets lying around |
+      | Write the file under `outputDir` | cleaned every run, never tracked | no re-use between runs |
+      | Test creates its own data | no shared state at all | needs an API to create data; slower per test |
+
+      **Alternatives and neighbours:** `context.setStorageState()` (v1.59) to swap the state inside an existing
+      context - for example after a re-login; a Playwright fixture that re-authenticates on `401`; a dedicated
+      "auth" test suite for the sign-in form itself. For how the same state works across browsers, devices and
+      environments, see the later lesson on projects and configuration; for how workers are scheduled and why
+      shared data flakes, the lesson on parallel runs.
+
+  - id: summary
+    kind: summary
+    concepts: [pw-auth-storage-state, pw-auth-accounts-and-isolation, pw-auth-stale-state-and-secrets]
+    title: Quick reference
+    body: |
+      - **Log in once** in a setup project (`testMatch` the setup file), list it in `dependencies`, and give the
+        dependent projects `use: { storageState }`. Wait for proof of sign-in before saving.
+      - **Saved:** cookies and localStorage. **Only on request:** IndexedDB (`indexedDB: true`), OPFS,
+        passkeys. **Never:** sessionStorage - replay it with `addInitScript`.
+      - **API login:** `request.post(...)` then `request.storageState({ path })`. **UI login:** one test.
+      - **Each test = a new context.** Contexts isolate the *browser*; the *server* still sees one session and
+        one account per login.
+      - **Accounts:** shared (read-only suites) / per worker (`parallelIndex`, when tests change account data) /
+        per role (two contexts in one test).
+      - **Stale state:** file missing, cookie past `expires`, or session rejected. Check, then re-authenticate.
+        `--no-deps` and UI mode skip the setup project.
+      - **Secrets:** a state file is a session - never commit it; use a temp folder, `outputDir` or an ignored
+        folder.
+      - **Logged out:** `test.use({ storageState: { cookies: [], origins: [] } })`.
+
+exercises:
+  - id: what-is-not-saved
+    type: mcq
+    concept: pw-auth-storage-state
+    skill: recall
+    title: What the snapshot leaves out
+    prompt: |
+      A sign-in page sets a cookie, writes `localStorage.prefs` and writes `sessionStorage.tabToken`. A test
+      saves `context.storageState({ path })` after signing in and a new context loads the file. Which of the
+      three is **not** in the new context?
+    options:
+      - id: cookie-gone
+        text: "The cookie, because HttpOnly cookies are deliberately left out of a state file for security reasons"
+        feedback: HttpOnly cookies are saved - the portal's session cookie is HttpOnly and is in the state file shown in this lesson.
+      - id: session-storage-gone
+        text: "`sessionStorage.tabToken` - the state file has no sessionStorage, and Playwright has no API for it"
+        feedback: Correct. The guide says Playwright "does not provide API to persist session storage" and gives an addInitScript workaround.
+      - id: local-storage-gone
+        text: "`localStorage.prefs`, because localStorage is only written to the file when you pass an extra option"
+        feedback: localStorage is always saved. The opt-in parts are IndexedDB, the origin private file system and passkeys.
+      - id: nothing-gone
+        text: Nothing - all three are saved, per origin
+        feedback: sessionStorage is per tab and is not part of the snapshot.
+    correct: [session-storage-gone]
+    hints:
+      - Which of the three disappears when you close the tab?
+    solution: |
+      **`sessionStorage`.** Cookies and localStorage are always in the snapshot; IndexedDB needs
+      `indexedDB: true`; sessionStorage cannot be saved with the API at all. If a login depends on it, replay it
+      with `context.addInitScript` as the guide shows.
+    followUp: |
+      Write the line that reads the page's sessionStorage into a string you can save, and say why the replay
+      script checks `window.location.origin`.
+
+  - id: indexeddb-token
+    type: mcq
+    concept: pw-auth-storage-state
+    skill: application
+    title: Signed in locally, signed out in the test
+    prompt: |
+      An app keeps its login token in IndexedDB. The setup test signs in and saves
+      `context.storageState({ path: 'user.json' })`. Tests load the file and the app shows the sign-in page, with
+      no error anywhere. What is the cause and fix?
+    options:
+      - id: expired-immediately
+        text: "The session cookie expired during setup - raise the session lifetime on the server and save again"
+        feedback: There is no cookie in this scenario; the token is in IndexedDB. A lifetime change would not put it in the file.
+      - id: wrong-origin
+        text: "The state was saved for the wrong origin, so it should be saved from the exact page the tests open"
+        feedback: The origin is right; the data type is the problem. Origins list localStorage, and IndexedDB is not saved unless requested.
+      - id: needs-indexeddb-flag
+        text: "IndexedDB is not in the snapshot by default - save with `storageState({ path, indexedDB: true })`"
+        feedback: Correct. The docs - "IndexedDB is not included in the snapshot by default" - name this exact case.
+      - id: use-session-storage
+        text: Switch to sessionStorage, which Playwright restores automatically
+        feedback: Playwright does not restore sessionStorage either; it has no API for it.
+    correct: [needs-indexeddb-flag]
+    hints:
+      - What do the docs say about what is included "by default"?
+    solution: |
+      **`indexedDB: true`.** The silent "signed out" is the symptom - the file loads fine, it simply lacks the
+      token. Confirm by opening the saved JSON and looking for the database name.
+    followUp: |
+      How would you prove in a test that the flag made the difference, using only the saved files?
+
+  - id: setup-vs-globalsetup
+    type: mcq
+    concept: pw-auth-storage-state
+    skill: application
+    title: Where should the login live?
+    prompt: |
+      Your team wants the login to appear in the HTML report, record a trace when it fails, and use the
+      `request` fixture. Which design gives that?
+    options:
+      - id: global-setup-file
+        text: "A `globalSetup` file in the config that launches its own browser and saves the state to disk"
+        feedback: Per the docs' comparison table, globalSetup is not shown in the report, records no trace and gets no Playwright fixtures.
+      - id: setup-project
+        text: A setup project (`testMatch` for `*.setup.ts`) listed in the other projects' `dependencies`
+        feedback: Correct. Setup tests are regular tests - reported, traced and able to use fixtures.
+      - id: before-all
+        text: "A `beforeAll` hook in every spec file that signs in through the form"
+        feedback: That logs in once per file per worker - many logins - and still does not produce a shared file for the projects.
+      - id: login-each-test
+        text: A `beforeEach` that signs in through the form
+        feedback: It works, but it is exactly the repeated login the setup project exists to remove.
+    correct: [setup-project]
+    hints:
+      - Which option makes the login "just another test"?
+    solution: |
+      **Project dependencies.** The docs call them the recommended approach and list what you gain: report
+      visibility, traces, fixtures, retries and the usual config options.
+    followUp: |
+      What happens to the dependent project's tests when the setup test fails, and what is printed?
+
+  - id: parallel-settings
+    type: mcq
+    concept: pw-auth-accounts-and-isolation
+    skill: application
+    title: Two tests, one setting
+    prompt: |
+      One test checks how the merchant settings page renders; another test changes a setting. Both use the
+      merchant file from a setup project and run in parallel workers. They fail intermittently. What does the
+      Authentication guide recommend?
+    options:
+      - id: serial-everything
+        text: "Set `workers: 1` for the whole project so that nothing runs in parallel any more, ever"
+        feedback: It removes the collision at the cost of the whole suite's speed; the guide has a targeted fix.
+      - id: more-contexts
+        text: "Open one more browser context per test so that the two tests cannot see each other"
+        feedback: They already have separate contexts. The collision is on the account's server-side data, which contexts do not isolate.
+      - id: account-per-worker
+        text: One account per parallel worker - a worker-scoped fixture that logs in once per worker, keyed on `parallelIndex`
+        feedback: "Correct. \"Moderate: one account per parallel worker\" is for tests that modify server-side state."
+      - id: shared-retry
+        text: "Keep the shared account exactly as it is and set `retries: 3` so that a failing test is simply repeated until it finally passes"
+        feedback: Retries hide the race; a test that passes on retry is reported flaky, and the underlying collision stays.
+    correct: [account-per-worker]
+    hints:
+      - Contexts are already separate. What is still shared?
+    solution: |
+      **One account per worker.** Workers running at the same time have different `parallelIndex` values, so
+      the index selects the account; each worker logs in once and its tests reuse that state.
+    followUp: |
+      Why is `parallelIndex` a better key than `workerIndex` when a worker has crashed and been restarted?
+
+  - id: two-roles-one-test
+    type: mcq
+    concept: pw-auth-accounts-and-isolation
+    skill: application
+    title: The merchant refunds, the customer sees it
+    prompt: |
+      A test must check that after a merchant-admin refunds an order, the customer's order list shows
+      REFUNDED. What is the cleanest setup?
+    options:
+      - id: sign-out-in-between
+        text: "Use one `page`: sign in as the merchant, refund, sign out, then sign in as the customer through the form"
+        feedback: It works but repeats two form logins in the test, and the test now depends on sign-out working.
+      - id: two-contexts
+        text: Two browser contexts, one from the customer's state and one from the merchant-admin's, as fixtures
+        feedback: Correct - two contexts are two different people at once, and the docs show this as "multiple roles with POM fixtures".
+      - id: same-state
+        text: Use the merchant state for both pages and compare their views
+        feedback: Then the second "customer" is a merchant - the customer's view is never tested.
+      - id: mock-customer
+        text: Mock the customer's orders request with page.route
+        feedback: A mock cannot prove the merchant's refund reached the customer's data.
+    correct: [two-contexts]
+    hints:
+      - How many people are in this scenario, and how many cookie jars do you need?
+    solution: |
+      **Two contexts**, each created from its role's file. Close both in the fixture teardown.
+    followUp: |
+      Which scope (worker or test) should the role logins and the role pages have, and why?
+
+  - id: parallel-refund-409
+    type: mcq
+    concept: pw-auth-accounts-and-isolation
+    skill: analysis
+    title: Passes alone, fails together
+    prompt: |
+      Six refund tests each refund "the first order" of the merchant account `lena`. Run one at a time they
+      pass. Run on four workers, one or two fail per run with `409 more than the remaining amount`, and which
+      ones changes. The server log shows two refund requests for the same order, milliseconds apart. What is the
+      most likely cause?
+    options:
+      - id: server-bug
+        text: "The refund API double-charges under load - raise a defect against the portal's refund endpoint"
+        feedback: The portal rejected the second request, which is correct behaviour. The log shows the tests asked twice.
+      - id: shared-order
+        text: The tests share one account and one order list, so two tests race to refund the same order
+        feedback: Correct. The failures move between runs and the same order id appears twice - shared data, not a product bug.
+      - id: stale-state
+        text: "The saved state expired during the run, so the server rejects the cookie for some tests"
+        feedback: An expired session would give 401, and every test would fail, not one or two.
+      - id: slow-browser
+        text: The refund button is not ready - add a longer timeout
+        feedback: The click happened and the request was sent; a longer timeout changes nothing about two requests for one order.
+    correct: [shared-order]
+    hints:
+      - What status does an expired session give, and what status does a double refund give?
+      - What do all six tests have in common?
+    solution: |
+      **A shared account's shared data.** Confirm it by repeating with one worker (passes) and with
+      `--repeat-each` (fails, different tests), and by reading the two requests' order ids. Fix by giving each
+      test its own order or each worker its own account.
+    followUp: |
+      Write the assertion that keeps one deliberate "second refund is rejected" test valid while the others are
+      fixed.
+
+  - id: expired-state-cause
+    type: mcq
+    concept: pw-auth-stale-state-and-secrets
+    skill: application
+    title: Yesterday's file
+    prompt: |
+      The suite passed yesterday. Today every test fails on its first page with "element not found", though
+      nothing in the app changed. The state file is intact. What do you check first?
+    options:
+      - id: rewrite-locators
+        text: "Rewrite the locators on the first page, because the page has probably changed overnight"
+        feedback: Nothing in the app changed; "element not found" on the first page of a signed-in suite usually means the sign-in page was shown instead.
+      - id: delete-node-modules
+        text: "Reinstall the dependencies and the browsers, in case the installation went stale"
+        feedback: The failure shape - the first page, every test - points to authentication, not tooling.
+      - id: server-session
+        text: Whether the session in the file is still accepted - its `expires` time and a `GET /api/me` with that state
+        feedback: Correct. A state file can be unexpired on disk and dead on the server; the file and the server answer different questions.
+      - id: more-workers
+        text: "Run with fewer workers in case the machine is overloaded and every first page request is timing out at once"
+        feedback: Load causes timeouts in a few tests, not the same failure everywhere.
+    correct: [server-session]
+    hints:
+      - What would the page show if you were signed out?
+    solution: |
+      **The session, from both sides.** Look at `expires` in the file, then ask the server with the saved state.
+      A 401 means re-run the setup project; the durable fix is a helper that checks before trusting a file.
+    followUp: |
+      What would you add to the login helper so the error says "stored session rejected" instead of "element not found"?
+
+  - id: commit-state
+    type: mcq
+    concept: pw-auth-stale-state-and-secrets
+    skill: application
+    title: Can the state file be committed?
+    prompt: |
+      A colleague proposes committing `merchant.json` so CI does not need to log in. What is the right response?
+    options:
+      - id: fine-test-account
+        text: "It is fine - it is only a test account, the repository is private and the file is small"
+        feedback: The docs discourage it for private and public repositories alike, and a merchant-admin session can issue refunds until it expires.
+      - id: encrypt-it
+        text: "Commit it, but base64-encode the file first so the cookie is not readable at a glance"
+        feedback: Base64 is an encoding, not protection; anyone can decode it.
+      - id: never-commit
+        text: Do not commit it - write it at run time (setup project) under a temp or output folder and ignore that folder
+        feedback: "Correct. The docs: \"We strongly discourage checking them into private or public repositories.\""
+      - id: commit-short
+        text: "Commit it only if the session lifetime is short, because a short-lived session is not worth stealing from anyone's repository"
+        feedback: It is stale by CI time anyway, and a short lifetime does not make secrets in history acceptable.
+    correct: [never-commit]
+    hints:
+      - What can that cookie do?
+    solution: |
+      **Generate it in the run and keep it out of git.** A stale committed file would not even work in CI (the
+      session ended long ago), and an old one in history is a credential.
+    followUp: |
+      Where do the account's password and the portal URL come from in CI, if not from the repository?
+
+  - id: logged-out-path
+    type: mcq
+    concept: pw-auth-stale-state-and-secrets
+    skill: application
+    title: Testing the visitor who is not signed in
+    prompt: |
+      The project gives every test the customer's state. One file must check what a visitor with no session sees
+      on `/account.html`. What is the standard way?
+    options:
+      - id: sign-out-click
+        text: "Click Sign out at the start of the test, which ends the signed-in session for the file"
+        feedback: That ends the shared server session (the account's session), which other tests may be using.
+      - id: delete-file
+        text: "Delete the state file before the test runs and restore it again afterwards"
+        feedback: Other tests and projects read that file; and the test would depend on file-system timing.
+      - id: reset-use
+        text: "`test.use({ storageState: { cookies: [], origins: [] } })` in that file or describe"
+        feedback: "Correct. The guide: \"You can reset storage state in a test file to avoid being authenticated that was set up for the whole project.\""
+      - id: clear-cookies-after
+        text: Navigate first, then `context.clearCookies()`
+        feedback: The first navigation already ran signed in, and the page may have set other state; start empty instead.
+    correct: [reset-use]
+    hints:
+      - Which option leaves the other tests' sessions alone?
+    solution: |
+      **`test.use({ storageState: { cookies: [], origins: [] } })`.** The context starts empty, nothing on the
+      server changes, and the protected page redirects to sign-in.
+    followUp: |
+      Why must the logged-out test not call the portal's sign-out endpoint with the shared cookie?
+
+  - id: api-or-ui-login
+    type: mcq
+    concept: pw-auth-storage-state
+    skill: application
+    title: API login or form login?
+    prompt: |
+      The portal has `POST /api/login`. You need merchant and customer states for 150 tests. Which approach?
+    options:
+      - id: all-form
+        text: "Log in through the form in every test, because the form is what real users use"
+        feedback: That repeats a slow, failure-prone path 150 times; one test of the form is enough.
+      - id: api-plus-one-form
+        text: Log in through the API in the setup project, and keep one test that uses the real form
+        feedback: Correct. The API is faster and has fewer failure points; the form keeps its own coverage in one place.
+      - id: api-no-form
+        text: "Log in through the API for every test and never test the form at all, to save time"
+        feedback: Then nothing checks the sign-in page, validation messages or redirects.
+      - id: mock-login
+        text: "Mock the login request with `page.route` so that it always succeeds and every test can start at once"
+        feedback: A mock cannot give you a real session; protected pages would redirect anyway.
+    correct: [api-plus-one-form]
+    hints:
+      - What does each of the 150 tests need - a session, or proof that the form works?
+    solution: |
+      **API login for the state, one real form test.** API logins skip the browser; keep form coverage where it
+      belongs.
+    followUp: |
+      Which of the API's session guarantees must hold for `request.storageState()` to produce a usable file?
+
+  - id: no-deps-flag
+    type: mcq
+    concept: pw-auth-stale-state-and-secrets
+    skill: analysis
+    title: A green run that means less than it says
+    prompt: |
+      The portal's login endpoint now also requires a `deviceId` field. A developer has been running
+      `npx playwright test --project=customer --no-deps` all day and it stays green. The CI run, without the
+      flag, is red. Which explanation fits?
+    options:
+      - id: ci-flaky
+        text: "CI is flaky and the failures are unrelated to the change - add `retries` so that the build passes again"
+        feedback: A retry cannot make a rejected login succeed; the failure is deterministic, and retries would only hide it.
+      - id: skipped-setup
+        text: "`--no-deps` skips the setup project, so the changed login never ran locally; the old file still works on the running portal"
+        feedback: Correct. A green `--no-deps` run proves only that the existing file is accepted; CI's red setup test is the honest signal.
+      - id: ci-slow
+        text: "CI machines are slower, so the sign-in page times out there, while the developer's laptop copes with it fine - add a longer timeout for the sign-in page in CI"
+        feedback: Slowness gives timeouts in some tests, not a consistent failure that disappears when the setup project is skipped.
+      - id: flag-faster
+        text: "`--no-deps` makes tests faster, and faster runs pass more often"
+        feedback: Speed does not change outcomes; skipping setup changes which state the tests use.
+    correct: [skipped-setup]
+    hints:
+      - Which part of the pipeline did the local command never run?
+    solution: |
+      **The setup project.** `--no-deps` "ignores all dependencies and teardowns", so a green local run says
+      nothing about the logins. Look at CI's setup test first - it should be the red one, with the login's
+      status in its error.
+    followUp: |
+      Name two things that can differ between a long-lived local server and a fresh CI server for a saved state.
+
+  - id: order-auth-setup
+    type: order
+    concept: pw-auth-storage-state
+    skill: application
+    title: Put the authentication setup in order
+    prompt: |
+      Put these steps in the order you would do them when adding stored authentication to a suite.
+    items:
+      - id: choose-folder
+        text: Choose a folder for state files that is outside version control (temp, outputDir or an ignored folder)
+      - id: write-setup
+        text: Write the login as a setup test that waits for the signed-in page, then saves the storage state
+      - id: add-project
+        text: Add a setup project with a testMatch for it, and list it in the dependencies of the other projects
+      - id: point-use
+        text: Point each project's use.storageState at its role's file
+      - id: remove-logins
+        text: Remove the logins from the individual tests and run the suite
+      - id: logged-out
+        text: Add one test for the logged-out path with an empty storage state
+    hints:
+      - What must exist before the setup test can write a file?
+      - The projects can only point at files the setup will create.
+    solution: |
+      Folder, setup test, setup project and dependencies, `use.storageState`, remove the logins, then the
+      signed-out test. Removing the logins last-but-one proves the tests really use the state.
+    followUp: |
+      Where in this order does a stale-state check belong?
+
+  - id: save-too-early
+    type: debug
+    concept: pw-auth-storage-state
+    skill: analysis
+    title: The state with no session
+    prompt: |
+      Every test using this setup's state is redirected to the sign-in page. Click the line that is wrong.
+    language: typescript
+    code: |
+      setup('authenticate', async ({ page }) => {
+        await page.goto('/login.html');
+        await page.getByLabel('Username').fill('mira');
+        await page.getByLabel('Password').fill(password);
+        await page.getByRole('button', { name: 'Sign in' }).click();
+        await page.context().storageState({ path: customerState });
+      });
+    correctLines: [6]
+    lineNotes:
+      - line: 5
+        note: The click is right - what is missing is waiting for its effect.
+      - line: 2
+        note: Opening the sign-in page is the correct first step.
+      - line: 4
+        note: Filling the password is fine; the problem comes after the click.
+    hints:
+      - What happens between the click and the cookie arriving?
+      - What can the test wait for that only the signed-in page shows?
+    solution: |
+      **Line 6.** The login is asynchronous - a request, then a redirect. Saving straight after the click can
+      capture a context that does not yet hold the cookie. Add `await expect(page.getByTestId('who')).toHaveText(...)`
+      (or `waitForURL`) before the save, as the guide's comments advise: "Wait until the page receives the cookies."
+    followUp: |
+      Add the assertion so the failure message names the account that did not sign in.
+
+  - id: stale-state-causes
+    type: short
+    concept: pw-auth-stale-state-and-secrets
+    skill: analysis
+    title: Works locally, redirects to sign-in in CI
+    prompt: |
+      Name three different reasons a saved state file might not sign a test in, and the cheapest check for each.
+    hints:
+      - Think of the file, the clock and the server.
+    modelAnswer: |
+      1. The file is missing, unreadable or never got a cookie - check that it exists, parses and holds the
+         session cookie.
+      2. The cookie's `expires` time has passed - compare `expires` (Unix seconds) with the clock.
+      3. The server no longer accepts the session (restart, sign-out elsewhere, revoked) - call an
+         authenticated endpoint such as `/api/me` with the saved state and look for 401.
+    rubric:
+      - Named a problem with the file itself
+      - Named expiry by time
+      - Named server-side rejection of an apparently valid cookie
+      - Gave a cheap check for each rather than "log in again"
+    solution: |
+      The three come from three owners - the file, the clock and the server - so each needs its own check.
+      `ensureFreshState` in the coding exercise implements them in that order.
+    followUp: |
+      Which of the three can a test run detect without any network access?
+
+  - id: role-test-design
+    type: testdesign
+    concept: pw-auth-accounts-and-isolation
+    skill: application
+    title: Design the roles for the refund suite
+    prompt: |
+      The SandPay merchant portal has customers, merchant-admins and (later) an operator. Design how the suite
+      authenticates for these tests: view own orders (customer), refund an order (merchant), a customer must not
+      be able to refund, and merchant refunds appear to the customer. Give accounts, state files, worker
+      strategy, the preconditions and steps of the last test, the expected result and the evidence.
+    hints:
+      - Which of these tests change data, and who else could touch it?
+      - Where would the two roles' pages come from in the last test?
+    modelAnswer: |
+      - **States:** `customer.json` and `merchant-admin.json`, created in a setup project (API login), written
+        under the output or temp folder.
+      - **Accounts:** read-only customer checks can share one customer; refunds change data, so each worker
+        gets its own merchant account (own shop and orders) via `parallelIndex`, or each test creates its own
+        order.
+      - **Last test, precondition:** an order owned by the customer in the merchant's shop. **Steps:** customer
+        page and merchant page open from their states; merchant refunds; customer reloads. **Expected:** the
+        customer sees REFUNDED; the portal returned 200. **Evidence:** both pages' text, the refund response,
+        trace.
+      - **Negative:** the customer's state calling the refund API returns 403 and the button is absent.
+    rubric:
+      - Separate state per role
+      - Distinguishes data-changing tests and picks a strategy that avoids collisions
+      - Uses two contexts in the cross-role test
+      - Includes a negative authorisation check for the customer
+      - States evidence, not just "it works"
+    solution: |
+      The decisive question is "who else can change this data?" - it decides shared account, per-worker account
+      or per-test data.
+    followUp: |
+      How does the design change when the operator role can see every shop?
+
+  - id: interview-auth
+    type: interview
+    concept: pw-auth-accounts-and-isolation
+    skill: application
+    title: "Interview: authentication in a parallel Playwright suite"
+    prompt: |
+      **Interviewer:** "Our payments portal has customer and admin roles. How would you handle login in a
+      Playwright suite that runs in parallel and takes ten minutes today because every test logs in?"
+    hints:
+      - Setup project, storage state, roles, accounts, staleness, secrets.
+    modelAnswer: |
+      - A setup project logs in once per role (API if available) and saves storage state; projects depend on it
+        and start signed in. Wait for proof of sign-in before saving.
+      - Roles: one file per role; fixtures give a page per role, so a test can use customer and admin together.
+      - Parallel safety: a shared account only if tests don't change its data; otherwise one account per worker
+        keyed on `parallelIndex`, or each test creates its own data. Contexts isolate the browser, not the
+        server session.
+      - Hygiene: the state file is a session - not in git, written to a temp or output folder; check expiry and
+        server acceptance, or re-run setup; keep a real form login test and a logged-out test.
+    followUps:
+      - A test needs sessionStorage after login. What do you do?
+      - The state file is valid on disk but tests are signed out. Why?
+      - How do you keep the setup from becoming a single point of failure?
+    rubric:
+      - Described a setup project with dependencies and storage state
+      - Handled roles with separate states or fixtures
+      - Addressed parallel safety, naming the shared server-side data
+      - Covered staleness and secrets
+      - Kept coverage of the form login and the logged-out path
+    solution: |
+      Strong answers connect the mechanism (state files, contexts) to the risk (shared server-side data) and
+      mention expiry and secrets without prompting.
+
+  - id: auth-login-pw
+    type: coding
+    concept: pw-auth-storage-state
+    skill: application
+    title: Log in once and save the state
+    prompt: |
+      Implement `loginViaApi` and `loginViaUi` in `auth-login.ts`. The first logs in through
+      `POST /api/login` with a fresh `APIRequestContext` and saves its state; the second logs in through the
+      form, waits until the account page shows who is signed in, and saves the page's context state. Both create
+      the folder, and the API one throws `login failed for <username>: HTTP <status>` when the server refuses.
+      The tests start the fixture server themselves (`support/auth-server.mjs`, a free local port per worker).
+    project: playwright
+    files:
+      - exercises/auth/auth-login.ts
+    test: tests/auth/auth-login.spec.ts
+    command: npx playwright test tests/auth/auth-login.spec.ts
+    hints:
+      - "`request.newContext({ baseURL })` gives an isolated API client; dispose it in a `finally`."
+      - "`await context.storageState({ path })` writes the file; it needs the folder to exist (`mkdirSync(..., { recursive: true })`)."
+      - "For the form: label Username, label Password, button Sign in; then `expect(page.getByTestId('who'))` before saving."
+    modelAnswer: |
+      ```ts
+      export async function loginViaApi(baseURL: string, account: Account, statePath: string) {
+        const context = await request.newContext({ baseURL });
+        try {
+          const response = await context.post('/api/login', { data: account });
+          if (!response.ok()) throw new Error(`login failed for ${account.username}: HTTP ${response.status()}`);
+          mkdirSync(dirname(statePath), { recursive: true });
+          await context.storageState({ path: statePath });
+        } finally {
+          await context.dispose();
+        }
+      }
+      ```
+      `loginViaUi` fills the form, clicks Sign in, **awaits** `expect(page.getByTestId('who')).toContainText(username)`
+      and only then calls `page.context().storageState({ path })`.
+    rubric:
+      - Every test in auth-login.spec.ts passes
+      - The API login uses a new APIRequestContext and disposes it, even when the login fails
+      - The state is saved only after the login is confirmed (response.ok() or the signed-in page)
+      - A refused login throws with the account name and the HTTP status, and leaves no file behind
+    solution: |
+      The tests check the cookie (HttpOnly), the localStorage item the form login adds, the missing
+      sessionStorage, and that a new context from the file starts signed in. Reference:
+      `solutions/auth/auth-login.ts`.
+    followUp: |
+      Add a `passwordFromEnv` helper that throws a clear message when the environment variable is missing,
+      instead of sending an empty password.
+
+  - id: role-fixtures-pw
+    type: coding
+    concept: pw-auth-accounts-and-isolation
+    skill: application
+    title: A signed-in page per role
+    prompt: |
+      In `role-test.ts`, implement the worker-scoped `roleStates` fixture (log in as the customer and as the
+      merchant-admin once per worker, saving files under `workerInfo.project.outputDir`) and the test-scoped
+      `customerPage` and `merchantPage` fixtures (a new context from the role's file for each test, one page,
+      closed afterwards). The spec uses both pages in one test and counts the worker's logins.
+    project: playwright
+    files:
+      - exercises/auth/role-test.ts
+    test: tests/auth/auth-roles.spec.ts
+    command: npx playwright test tests/auth/auth-roles.spec.ts
+    hints:
+      - "`saveRoleState(roleServer.url, role, file)` is given; call it once for each role and `use` the paths."
+      - Name the files with `workerInfo.workerIndex` and the role so workers never share one.
+      - "`browser.newContext({ baseURL: roleServer.url, storageState: roleStates.customer })`, then `await use(await context.newPage())` and `await context.close()`."
+    modelAnswer: |
+      ```ts
+      roleStates: [
+        async ({ roleServer }, use, workerInfo) => {
+          const folder = join(workerInfo.project.outputDir, '.auth');
+          const file = (role: Role) => join(folder, `${workerInfo.workerIndex}-${role}.json`);
+          const states = { customer: file('customer'), 'merchant-admin': file('merchant-admin') };
+          await saveRoleState(roleServer.url, 'customer', states.customer);
+          await saveRoleState(roleServer.url, 'merchant-admin', states['merchant-admin']);
+          await use(states);
+        },
+        { scope: 'worker' },
+      ],
+      customerPage: async ({ browser, roleServer, roleStates }, use) => {
+        const context = await browser.newContext({ baseURL: roleServer.url, storageState: roleStates.customer });
+        await use(await context.newPage());
+        await context.close();
+      },
+      ```
+    rubric:
+      - Every test in auth-roles.spec.ts passes
+      - The logins are worker-scoped (exactly two for the worker), the pages test-scoped
+      - Each page comes from its own new context, closed after the test
+      - State files are written under the project output folder, named per worker and role
+    solution: |
+      The last test counts `roleServer.stats().logins` - it is 2 only if you log in once per role per worker,
+      not once per test. The refund test shows two roles interacting on one server. Reference:
+      `solutions/auth/role-test.ts`.
+    followUp: |
+      Add a third role, `operator`, with its own account on the server side: what changes in the fixtures, and
+      what stays the same?
+
+  - id: fresh-state-pw
+    type: coding
+    concept: pw-auth-stale-state-and-secrets
+    skill: application
+    title: Reuse a saved login only while it is good
+    prompt: |
+      Implement `ensureFreshState` in `fresh-state.ts`. It reuses the state file only if the file exists and is
+      valid JSON, has an `sp_session` cookie that is not past its `expires`, and the server accepts it
+      (`GET /api/me` is 200). Otherwise it logs in again, overwrites the file and returns `'refreshed'`
+      (`'reused'` when it kept the file). A refused login throws `login failed for <username>: HTTP <status>`.
+    project: playwright
+    files:
+      - exercises/auth/fresh-state.ts
+    test: tests/auth/auth-fresh-state.spec.ts
+    command: npx playwright test tests/auth/auth-fresh-state.spec.ts
+    hints:
+      - "`expires` is Unix seconds: compare with `Date.now() / 1000`; `-1` means a session cookie with no expiry."
+      - "Check the server with `request.newContext({ baseURL, storageState: statePath })` and `get('/api/me')`."
+      - Wrap the JSON read in try/catch - an unreadable file is just another reason to log in again.
+    modelAnswer: |
+      ```ts
+      if (sessionCookieStillValid(statePath) && (await serverAccepts(baseURL, statePath))) return 'reused';
+      // otherwise: new request context, POST /api/login, mkdir, storageState({ path }), return 'refreshed'
+      ```
+      with `sessionCookieStillValid` parsing the file (try/catch) and testing `expires === -1 || expires > Date.now() / 1000`.
+    rubric:
+      - Every test in auth-fresh-state.spec.ts passes
+      - Both the cookie expiry check and the server check are present (each has its own test)
+      - An unreadable or missing file leads to a login, not an exception
+      - The request contexts are disposed
+    solution: |
+      The tests end the session on the server while the file looks fine, and age the cookie on disk while the
+      server would accept it - each case needs a different check. Reference: `solutions/auth/fresh-state.ts`.
+    followUp: |
+      Make `ensureFreshState` safe for two workers that call it for the same file at the same moment. What
+      could go wrong, and what would you change?
+
+recall:
+  - id: recall-state-contents
+    concept: pw-auth-storage-state
+    prompt: What does a Playwright storage-state file contain, and what does it leave out?
+    answer: Cookies and localStorage always; IndexedDB, OPFS and passkeys only with the opt-in flags (indexedDB, opfs, credentials). Never sessionStorage - replay it with addInitScript.
+  - id: recall-setup-project
+    concept: pw-auth-storage-state
+    prompt: How do you run a login once before all tests, with a trace and a report entry?
+    answer: A setup project (testMatch the *.setup.ts file) listed in the dependencies of the other projects, which use storageState pointing at the file the setup saves.
+  - id: recall-api-login
+    concept: pw-auth-storage-state
+    prompt: How do you save state after an API login?
+    answer: Post the credentials with a request context, then await request.storageState({ path }) - no browser needed. Check response.ok() first.
+  - id: recall-isolation-limit
+    concept: pw-auth-accounts-and-isolation
+    prompt: Each test gets a fresh browser context - so why can two tests still interfere?
+    answer: Contexts isolate browser storage only. Contexts from the same state file hold the same session id, so the server sees one account and one session - shared data and a shared sign-out.
+  - id: recall-account-strategies
+    concept: pw-auth-accounts-and-isolation
+    prompt: When do you use a shared account, one per worker, and one per role?
+    answer: Shared when tests cannot affect each other; per worker (parallelIndex) when tests change the account's server-side data; per role when roles differ, with two contexts if a test needs two roles.
+  - id: recall-parallel-index
+    concept: pw-auth-accounts-and-isolation
+    prompt: Why key per-worker accounts on parallelIndex?
+    answer: Workers running at the same time always have different parallelIndex values (0 to workers-1), and a restarted worker keeps its value, so it keeps its account.
+  - id: recall-stale
+    concept: pw-auth-stale-state-and-secrets
+    prompt: Three ways a saved state stops working?
+    answer: The file is missing or corrupt; the cookie's expires time has passed; the server rejects the session. Check the file, the clock and the server (for example GET /api/me).
+  - id: recall-logged-out
+    concept: pw-auth-stale-state-and-secrets
+    prompt: How do you test the signed-out path in a project that is signed in by default?
+    answer: "test.use({ storageState: { cookies: [], origins: [] } }) in that file or describe, so the context starts with nothing."
+
+next:
+  - playwright-projects-config-and-organisation
+  - playwright-parallelism-sharding-and-flakiness
+
+placement:
+  - id: place-state-contents
+    type: mcq
+    concept: pw-auth-storage-state
+    skill: application
+    title: A login that stores its token in sessionStorage
+    prompt: |
+      A legacy admin page keeps its signed-in marker in `sessionStorage` (the cookie alone does not unlock the
+      page). The setup project saves the state after login. What happens in a test that loads the state, and
+      what is the documented remedy?
+    options:
+      - id: works-anyway
+        text: "It works - storage state includes sessionStorage, so the marker is restored with the cookie"
+        feedback: sessionStorage is not part of the snapshot; Playwright offers no API for it.
+      - id: replay-init-script
+        text: "The marker is missing; read sessionStorage after login and replay it with `addInitScript`"
+        feedback: Correct - this is the workaround in the Authentication guide.
+      - id: set-flag
+        text: "The marker is missing; save with `storageState({ indexedDB: true })` to include it"
+        feedback: That flag adds IndexedDB, not sessionStorage.
+      - id: error
+        text: Playwright throws when the state file is loaded
+        feedback: The load succeeds; the page simply lacks the item, so it behaves as partly signed out.
+    correct: [replay-init-script]
+    solution: |
+      **Replay it with `addInitScript`** (and keep the origin check). The state file never contained it.
+
+  - id: place-accounts
+    type: mcq
+    concept: pw-auth-accounts-and-isolation
+    skill: analysis
+    title: Why isolated tests collide
+    prompt: |
+      Two refund tests each run in their own browser context, from the same merchant state file. They sometimes
+      both refund order H-1001 and one fails with 409. Someone says "contexts are isolated, so this is
+      impossible". What is the flaw?
+    options:
+      - id: contexts-share-memory
+        text: "Contexts share JavaScript memory inside the worker, so the two tests see each other's variables"
+        feedback: Contexts do not share page memory; the shared thing is on the server.
+      - id: server-shared
+        text: "Contexts isolate browser storage, but both hold the same session id, so the server sees one account"
+        feedback: Correct. Isolation ends at the browser; the account's data is shared.
+      - id: file-shared
+        text: "Both contexts write to the state file when the test ends, which corrupts the stored cookie"
+        feedback: Contexts only read the file; they do not write it back.
+      - id: playwright-bug
+        text: "Playwright reuses one browser context for all the tests in a file, so the same cookie jar is shared by both"
+        feedback: Each test gets a new context by default, which is why the collision is about the server, not the context.
+    correct: [server-shared]
+    solution: |
+      **The server session and its data are shared.** Use an account per worker, or per-test data.
+
+  - id: place-stale
+    type: mcq
+    concept: pw-auth-stale-state-and-secrets
+    skill: application
+    title: Is this state file still good?
+    prompt: |
+      A state file's cookie says it expires in two hours, but the portal was restarted an hour ago and keeps
+      its sessions in memory. Is the file safe to reuse?
+    options:
+      - id: yes-not-expired
+        text: "Yes - the cookie's own expiry has not passed, so the file is still good for two more hours"
+        feedback: The cookie's expiry is the client's view; after the restart the server no longer knows the session.
+      - id: no-ask-server
+        text: "Not safely - ask the server with an authenticated request and log in again if refused"
+        feedback: Correct. Expiry on disk and acceptance by the server are separate facts.
+      - id: yes-httponly
+        text: Yes - HttpOnly cookies survive restarts
+        feedback: HttpOnly only controls script access in the browser; it says nothing about server memory.
+      - id: no-delete-always
+        text: No - always delete the file and log in again in every run
+        feedback: Safe but throws away the speed benefit; checking first is cheaper than always re-logging.
+    correct: [no-ask-server]
+    solution: |
+      **Ask the server.** An authenticated call such as `GET /api/me` with the saved state tells you whether the
+      session still exists.

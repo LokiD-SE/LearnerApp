@@ -1,0 +1,1582 @@
+id: playwright-parallelism-sharding-and-flakiness
+title: Parallel runs, sharding and flaky tests
+subject: playwright
+module: playwright-at-scale
+level: advanced
+estimatedMinutes: 110
+status: published
+summary: Workers, fully parallel mode, serial mode, locks and sharding, then finding, classifying and fixing flaky tests - proved with --repeat-each - instead of retrying them away.
+tags: [playwright, parallel, workers, fullyparallel, sharding, retries, flaky tests, repeat-each, last-failed, max-failures, test isolation, idempotency, payments, interview]
+
+environment: |
+  - **Tool:** Playwright Test 1.64.0 (the version `practice/playwright` pins), TypeScript, Node 24.21. Every command
+    output below was printed on 2 December 2026 on one Linux machine with 14 logical CPU cores and Google Chrome
+    158.0.8127.36 installed (`npx playwright --version` prints 1.64.0). The demonstrations in the code section use
+    plain Node tests and small local services, so they need no browser. The three practice exercises use the
+    SandPay Demo Shop in Chrome (`PW_CHANNEL=chrome`).
+  - **Timings:** the durations in the outputs are **this machine, one run**. They show shape, not speed - do not
+    compare them with your own.
+  - **From the docs (playwright.dev, as documented on 2 December 2026)** - the behaviour the lesson relies on, quoted
+    or paraphrased closely:
+    - By default test files run in parallel; "Tests in a single file are run in order, in the same worker
+      process". Workers are OS processes with their own browser; "You can't communicate between the workers";
+      workers are "always shutdown after a test failure".
+    - `workers` defaults to half of the logical CPU cores (also accepts a percentage string).
+    - `fullyParallel` and `test.describe.configure({ mode: 'parallel' | 'serial' | 'default' })`; serial mode
+      skips the rest of the group after a failure and retries the whole group together; the docs say serial "is
+      not recommended".
+    - `testInfo.workerIndex` is unique per worker process starting at 0; `testInfo.parallelIndex` is between 0 and
+      `workers - 1`, and a restarted worker "has the same parallelIndex" and a new `workerIndex`.
+    - Sharding with `--shard=x/y`: "Playwright can only shard tests that can be run in parallel. By default, this
+      means Playwright will shard test files." With `fullyParallel: true` individual tests are split and "each
+      shard will attempt to balance the number of individual tests it runs"; without it, file-level granularity
+      means uneven files give uneven shards. Statically skipped tests are not counted when balancing.
+    - Retries: "passed" (first run), "flaky" ("failed on the first run, but passed when retried") and "failed"
+      (failed on the first run and all retries); `testInfo.retry` is 0 on the first run.
+    - CLI flags `--workers`, `--repeat-each <N>` ("Run each test N times"), `--retries`, `--last-failed` ("Only
+      re-run the failures"), `--max-failures <N>` / `-x`, `--fail-on-flaky-tests`, `--list`, `--shard`,
+      `--pass-with-no-tests`.
+    - `page.waitForTimeout` is marked "Discouraged": "Never wait for timeout in production. Tests that wait for
+      time are inherently flaky." Non-retrying assertions "can lead to a flaky test"; the docs point to
+      auto-retrying assertions, `expect.poll` and `expect.toPass`.
+  - **Version-specific, labelled where used:** `lock` (test details and `describe.configure`) was added in 1.64;
+    `retryStrategy: 'isolated'` in 1.62; `failOnFlakyTests` in 1.52; `testInfo.testId` in 1.32; `test.describe.configure`
+    in 1.10. Check the release notes if you use another version.
+  - **Observed here, not documented** - each marked "observed" in the text, with the run that shows it: with
+    `--repeat-each` every repetition ran in its own worker process; `--last-failed` after a `--repeat-each` run found
+    no tests unless `--repeat-each` was passed again; a run whose only problem is flaky tests exits with code 0, and
+    `--fail-on-flaky-tests` makes it exit 1; an empty shard ran nothing and exited 0. In the installed 1.64.0 package
+    (`lib/runner/index.js`, `filterForShard`) a shard is a range of the run-ordered test groups counted in tests, and
+    a group is never split - an implementation detail that explains the numbers, not a contract.
+  - **Not run here:** the GitHub Actions matrix is quoted from the sharding guide.
+  - **SandPay** (`https://api.sandpay.example`), its shop, services, order references and amounts are fictional. The
+    order service and payments service in the demos are tiny local Node servers written for this lesson.
+  - **Sources:**
+    - [Parallelism](https://playwright.dev/docs/test-parallel) - workers, `fullyParallel`, modes, serial, locks,
+      worker and parallel index, `maxFailures`, isolating data
+    - [Sharding](https://playwright.dev/docs/test-sharding) - `--shard`, balancing, merging blob reports, the matrix
+    - [Retries](https://playwright.dev/docs/test-retries) - passed, flaky, failed; serial retries; `testInfo.retry`
+    - [Command line](https://playwright.dev/docs/test-cli) - the flags used here
+    - [TestConfig](https://playwright.dev/docs/api/class-testconfig) - `workers`, `repeatEach`, `retries`,
+      `retryStrategy`, `maxFailures`, `failOnFlakyTests`, `shard`
+    - [TestInfo](https://playwright.dev/docs/api/class-testinfo) - `workerIndex`, `parallelIndex`, `repeatEachIndex`,
+      `retry`, `testId`
+    - [Test](https://playwright.dev/docs/api/class-test#test-describe-configure) - `test.describe.configure`
+    - [Fixtures](https://playwright.dev/docs/test-fixtures#worker-scoped-fixtures) - worker-scoped fixtures
+    - [Page - waitForTimeout](https://playwright.dev/docs/api/class-page#page-wait-for-timeout) and
+      [Assertions](https://playwright.dev/docs/test-assertions) - `expect.poll`, `toPass`, non-retrying assertions
+    - [Clock](https://playwright.dev/docs/clock) - `page.clock.setFixedTime`
+    - [Reporters](https://playwright.dev/docs/test-reporters) - "Passed on retry (flaky)", `onlyFailures`
+
+prerequisites:
+  - playwright-fixtures-and-page-objects
+  - playwright-locators-and-assertions
+  - playwright-projects-config-and-organisation
+
+concepts:
+  - id: pw-par-workers-and-shards
+    name: Workers, parallel modes and shards
+    summary: A run is a queue of units - files, or tests when they are allowed to run in parallel - pulled by worker processes; sharding splits the same units across machines, so balance depends on how big the units are.
+  - id: pw-par-outcomes-and-repeats
+    name: Outcomes, retries and repeats
+    summary: A test ends passed, failed or flaky (failed first, passed on retry); retries keep a pipeline green and hide the problem, while --repeat-each and --last-failed are how you measure and re-check it.
+  - id: pw-par-flake-diagnosis
+    name: Diagnosing flaky tests
+    summary: Classify the cause - race, shared state, order, time, data collision, environment - prove it by reproducing it on demand, and fix the cause instead of adding retries or sleeps.
+
+objectives:
+  - Explain how files, tests, describe groups and shards become units of work for workers, and choose workers, fullyParallel, serial, default or lock for a given suite.
+  - Predict how --shard splits a suite at file and at test granularity, and write a planner that balances shards by recorded duration.
+  - Read the passed, failed and flaky outcomes, and use --retries, --repeat-each, --last-failed and --max-failures without hiding a defect.
+  - Classify a flaky test by its cause, reproduce it on demand with a controlled counter or request order, and prove the fix with --repeat-each across several workers.
+  - Write fixtures that give every parallel test its own data, and helpers that wait for the signal the page gives instead of for time.
+
+sections:
+  - id: intuition
+    kind: intuition
+    concepts: [pw-par-workers-and-shards, pw-par-outcomes-and-repeats, pw-par-flake-diagnosis]
+    title: The idea in plain language
+    body: |
+      Picture a supermarket with several checkout lanes. The **workers** are the lanes: customers (test files, or
+      single tests) queue up and each lane serves one at a time. Open more lanes and the queue clears faster -
+      until two lanes share one till drawer, and the cash count starts to disagree. That is **parallelism**: it
+      speeds a suite up, and it exposes every place where two tests quietly share something.
+
+      A **shard** is a second shop. Two shops serve the same crowd in half the time - if you split the crowd
+      fairly. Splitting by "number of customers" is fair only when every customer buys about the same. One person
+      with a trolley for a whole street ruins the split, and no number of extra shops helps.
+
+      A **flaky** test is a till that sometimes miscounts. The cashier's reflex - "scan it again" - is a **retry**.
+      The total looks right the second time, so the queue moves on. But for a payments product the question that
+      matters is: *did the card get charged twice?* A retry makes a flaky test green. It does not tell you why it
+      was red, and it can repeat a side effect the product should have prevented.
+
+      This lesson is about three skills: scheduling the work (workers and shards), reading what the runner tells
+      you (passed, failed, flaky), and fixing the cause of a flake - provably, not hopefully.
+
+  - id: what
+    kind: what
+    concepts: [pw-par-workers-and-shards, pw-par-outcomes-and-repeats]
+    title: The vocabulary
+    body: |
+      | Term | Meaning |
+      |---|---|
+      | **worker** | An OS process that runs tests, with its own browser. Workers cannot talk to each other; the runner hands them work. Default count: half the logical CPU cores |
+      | **unit of work** | What one worker takes from the queue and runs in order: a whole file by default; a single test when it may run in parallel; a serial or default-mode group as one piece |
+      | `fullyParallel` | Config (or per project) that lets every test of every file run in parallel |
+      | `test.describe.configure({ mode })` | `'parallel'` - tests may run in separate workers; `'default'` - in order in one worker, but retried one at a time; `'serial'` - in order, and a failure skips the rest; the whole group is retried together |
+      | `lock` | Named lock (added in 1.64): tests sharing a lock name never overlap, across files, workers and projects; `-exclusive-` runs a test alone |
+      | `testInfo.workerIndex` / `parallelIndex` | Unique per worker process, from 0 / between 0 and `workers - 1`. A restarted worker gets a new `workerIndex` and keeps its `parallelIndex` |
+      | **worker-scoped fixture** | `[fn, { scope: 'worker' }]` - set up once per worker process, torn down when the worker ends. A test-scoped fixture is set up and torn down per test |
+      | **shard** | `--shard=x/y` - run the x-th of y slices of the suite; each slice usually runs on its own machine |
+      | **outcome** | `passed` (first run), `failed` (first run and every retry), `flaky` (failed, then passed on a retry) |
+      | `--retries N` | Re-run a failed test up to N more times |
+      | `--repeat-each N` | Run every test N times - a measuring tool, not a fix |
+      | `--last-failed` | Re-run only what failed in the previous run |
+      | `--max-failures N` / `-x` | Stop after N failed tests and skip the rest |
+      | `--fail-on-flaky-tests` | Exit with an error if any test is flaky |
+
+      **Flakiness** here means a test whose result changes without any change to the code or the test. Its causes
+      are the second half of this lesson.
+
+  - id: why
+    kind: why
+    concepts: [pw-par-workers-and-shards, pw-par-outcomes-and-repeats, pw-par-flake-diagnosis]
+    title: Why parallelism and flake-fixing matter
+    body: |
+      - **Feedback time decides whether people run the suite.** A 45-minute run is run once a day; a 6-minute run
+        gates every pull request. Workers use one machine's cores; shards use many machines.
+      - **Parallelism is a free test of isolation.** A suite that only passes with `--workers=1` is a suite whose
+        tests depend on each other. The failure is information, not bad luck.
+      - **Flaky tests destroy trust.** Once "just re-run it" becomes normal, a real regression is re-run until it
+        passes too - and nobody believes a red build.
+      - **Retries hide real bugs in payment flows.** A refund request that times out and is re-sent can refund
+        twice; a payment that is retried can charge twice. If the test goes green on the second attempt, the
+        pipeline has just certified a double-charge bug (an example below makes it visible - the
+        [idempotency keys](#/lesson/idempotency-keys) lesson is the product-side cure).
+      - **Time is money.** A flaky test costs a rerun of the whole pipeline for everyone, every time it fires.
+
+  - id: internals
+    kind: internals
+    concepts: [pw-par-workers-and-shards, pw-par-outcomes-and-repeats]
+    title: How the runner schedules, shards and retries
+    body: |
+      **Units and workers.** The runner turns the suite into units that must run together and in order: by
+      default one unit per file; with `fullyParallel` (or `mode: 'parallel'`) one unit per test. Workers pull units
+      from the queue. On this machine the practice project's three exercise files hold 17 tests, and the runner
+      printed:
+
+      ```text
+      Running 17 tests using 7 workers
+      ```
+
+      `nproc` printed 14 here, so the default of "half the logical CPU cores" is 7 workers.
+
+      **A failure retires the worker.** The retries guide: "Should any test fail, Playwright Test will discard the
+      entire worker process along with the browser and will start a new one." The new worker has a new
+      `workerIndex` and the same `parallelIndex`. Five tests, two workers, one of them (refund B) always failing -
+      printed by `testInfo`:
+
+      ```text
+      refund A: workerIndex=0 parallelIndex=0
+      refund B: workerIndex=1 parallelIndex=1
+      refund C: workerIndex=0 parallelIndex=0
+      refund E: workerIndex=0 parallelIndex=0
+      refund D: workerIndex=2 parallelIndex=1
+      ```
+
+      Worker 1 failed on refund B and was replaced by worker 2 - which kept parallel index 1. So
+      `parallelIndex` is the "slot" (good for a small pool of resources such as ports or database schemas) and
+      `workerIndex` identifies the process (good as a unique name within one run - not across runs).
+
+      **Fixtures follow the same lifetimes.** A worker-scoped fixture is created once per worker process and lives
+      until it ends - the right place for something expensive and shareable inside that worker. A test-scoped
+      fixture is created and torn down around every test. Module-level variables in a spec file are **per worker**:
+      every worker loads its own copy.
+
+      **Sharding works on the same units.** `--shard=x/y` keeps a slice of them. The docs' rule is that only units
+      that can run in parallel are split. In the installed 1.64.0 package the filter counts tests, hands each shard
+      its share of that count, and walks the units in run order: a unit lands in the shard its first test falls
+      into, and is never split. (That is how the numbers below come out; the documented contract is the sentence
+      about granularity.) Ten tests in four files, shard 1 of 2, `fullyParallel` off and then on:
+
+      ```text
+      file granularity       shard 1/2: 7 tests in 2 files     shard 2/2: 3 tests in 2 files
+      fullyParallel: true    shard 1/2: 5 tests in 2 files     shard 2/2: 5 tests in 3 files
+      ```
+
+      **It balances the number of tests, not the time.** Two files with three tests each - one with three
+      600 ms tests, one with three instant ones - sharded 1/2 and 2/2 with `fullyParallel` on:
+
+      ```text
+      shard 1 of 2:  3 passed (3.0s)   - the three slow tests
+      shard 2 of 2:  3 passed (1.0s)   - the three instant tests
+      ```
+
+      Equal counts, unequal time - the whole pipeline waits for shard 1. Exercise 3 is the planner that fixes this
+      from recorded timings.
+
+      **Retries and flaky.** The first attempt fails; the retry runs in a fresh worker; if it passes the test is
+      reported flaky. The JSON reporter has the same words: each test's `status` is `expected`, `unexpected`,
+      `flaky` or `skipped`, and `stats.flaky` counts them. `retryStrategy: 'isolated'` (1.62) runs retries at the
+      end, one by one in a single worker, so a retry cannot be disturbed by the rest of the suite (at the cost of
+      total time); `'immediate'` is the default.
+
+      **`--repeat-each` and fresh workers (observed).** Two tests, `--workers=1 --repeat-each=2`, each printing its
+      process id: repetition 0 ran in worker 0, repetition 1 in worker 1, a different process. So `--repeat-each`
+      reproduces randomness in *a test*; it does not reproduce state that builds up inside one worker across runs
+      of the suite - for that use a full-suite loop, `--workers=1`, or a shard.
+
+  - id: when
+    kind: when
+    concepts: [pw-par-workers-and-shards, pw-par-outcomes-and-repeats]
+    title: Which setting for which situation
+    body: |
+      | Situation | Use | Why |
+      |---|---|---|
+      | independent tests, long suite | `fullyParallel: true` | units become tests; shards balance by test, workers stay busy |
+      | a few tests must not run together (one shared account setting, a fraud-rules sandbox) | `{ lock: 'name' }` (1.64) | only those tests wait; the rest stay parallel; works across files and projects |
+      | a genuinely ordered journey (capture, then refund, then ledger check) | `mode: 'serial'`, small and rare | docs: "not recommended"; a failure skips the rest, retries repeat the whole group |
+      | one file you do not want to split | `mode: 'default'` on that describe | tests run in order in one worker, retried independently |
+      | debugging an ordering or sharing problem | `--workers=1` | one process, file order - if it then passes, you have a sharing bug |
+      | one machine is too slow | `--shard=x/y` on several CI jobs | split the units; merge reports afterwards (next lesson) |
+      | investigating a flake | `--repeat-each=N`, then `--workers=M` | measure the failure rate alone, then under concurrency |
+      | CI budget | `maxFailures` (docs example: 10 on CI) | stop a broken suite early |
+      | CI health | `retries: 1` or `2`, trace `on-first-retry`, and a flaky-count alert | retries buy time to fix; they must not become the fix |
+
+      What none of these replaces: **independent tests**. Workers, shards and locks schedule the tests you wrote; they
+      do not make a test that depends on another test's data correct.
+
+      Related: [fixtures and page objects](#/lesson/playwright-fixtures-and-page-objects) (the scopes behind the data
+      fixtures here), [locators, auto-waiting and assertions](#/lesson/playwright-locators-and-assertions) (the
+      waiting that replaces sleeps), [network mocking and API testing](#/lesson/playwright-network-and-api) (API setup
+      for per-test orders), [thread safety in parallel runs](#/lesson/parallel-runs-and-thread-safety) (the same
+      ideas in Selenium and Java) and [CI quality gates](#/lesson/ci-quality-gates) (what to enforce on flaky counts).
+
+  - id: visual
+    kind: visual
+    concepts: [pw-par-workers-and-shards, pw-par-flake-diagnosis]
+    title: "Diagrams: from files to workers, and the diagnosis path"
+    body: |
+      ```mermaid
+      flowchart TD
+          A["Spec files and tests"] --> B{"Allowed to run in parallel?"}
+          B -- "no: default mode" --> C["Unit = the whole file or group, run in order"]
+          B -- "yes: fullyParallel or mode parallel" --> D["Unit = one test"]
+          C --> E["Shard: keep a slice of the units for this machine"]
+          D --> E
+          E --> F["Workers pull units from the queue"]
+          F --> G{"A test failed?"}
+          G -- "no" --> H["Worker takes the next unit"]
+          G -- "yes" --> I["Worker is discarded, a new one starts - new workerIndex, same parallelIndex"]
+          I --> J["Retry runs in the new worker (if retries are on)"]
+      ```
+
+      Notice that sharding happens **before** workers: a shard decides which units a machine receives, workers decide
+      how that machine runs them. A huge unit cannot be split by either.
+
+      ```mermaid
+      flowchart TD
+          S["A test failed in CI, then passed on retry: flaky"] --> R["Reproduce on demand: --repeat-each=20 --workers=1"]
+          R --> Q{"Does it fail alone, in a loop?"}
+          Q -- "yes, sometimes" --> T["Race or time: a read without waiting, a clock, an environment limit"]
+          Q -- "no, never alone" --> W["Run with --workers=4: does it fail now?"]
+          W -- "yes" --> X["Shared state or data collision between parallel tests"]
+          W -- "no" --> Y["Run in a different order or one test alone: order dependence"]
+          T --> Z["Fix the cause: wait for the signal, fix the clock, isolate the data"]
+          X --> Z
+          Y --> Z
+          Z --> P["Prove it: --repeat-each=20, also with several workers; flaky count stays 0"]
+      ```
+
+      The loop at the top is the skill: a flake you can reproduce on demand is already half fixed.
+
+  - id: steps
+    kind: steps
+    concepts: [pw-par-flake-diagnosis, pw-par-outcomes-and-repeats]
+    title: "Procedure: diagnose and fix a flaky test"
+    body: |
+      1. **Collect the evidence of the first failure.** Which attempt failed (the report shows "Passed on retry" for
+         flaky tests), the error message, the trace from `on-first-retry`, the worker's `parallelIndex`, the time of
+         day. Do not touch the test yet.
+      2. **Reproduce it alone.** `npx playwright test path/to/file.spec.ts -g "test title" --repeat-each=20
+         --workers=1`. Count the failures: that is the failure rate.
+      3. **Reproduce it under concurrency.** The same command with `--workers=4` (or the CI number), and with the
+         whole file or suite. A failure that only appears here is shared state or a data collision.
+      4. **Classify** with the table below. Ask the question each class answers: *was something read before it was
+         ready?* *did two tests touch the same thing?* *does the result depend on the order, the clock or the
+         machine?*
+      5. **Control the cause in a fixture.** A counter, a gate on a request, a fixed clock: make the failure happen
+         every time. A flake you cannot cause on demand is a flake you cannot prove you fixed.
+      6. **Fix the cause.** Wait for the signal (web-first assertion, `expect.poll`, a response), isolate the data,
+         fix the clock, split the order dependence. Never "add a retry" or a `waitForTimeout`.
+      7. **Prove it.** `--repeat-each=20` with one worker, then with several, and the earlier failing combination.
+         Zero failures and zero flaky is evidence; a failure rate that was one in three makes twenty clean runs
+         very unlikely by luck (`(2/3)^20` is about 0.0003).
+      8. **Keep a guard.** Run the suite with `--fail-on-flaky-tests` (or alert on the flaky count), so a new flake
+         is noticed the day it appears.
+
+      **Classifying by symptom**
+
+      | Cause | Typical symptom | How to confirm | Fix |
+      |---|---|---|---|
+      | **Race / auto-wait gap** | Fails rarely, also alone; passes when slow; the error shows the *old* value | a gate or counter that delays the data makes it fail every time | wait for the page's own signal; `expect(locator)...`, `expect.poll`, `waitForResponse` |
+      | **Shared state** | Passes with `--workers=1`, fails with more; two tests fail together | `--workers=1` vs `--workers=4` | per-test data; a worker fixture for per-worker data; a `lock` for a real singleton |
+      | **Data collision** | "already exists", 409, wrong totals; fails on a second run or `--repeat-each` | run twice within the data lifetime | unique references per test, repeat and run; clean up |
+      | **Order dependence** | Passes in file order, fails alone (`-g`) or in a shard | run the test alone; run the file reversed | each test creates what it needs, in a fixture |
+      | **Time / date** | Fails near midnight, month-end, other time zones, daylight-saving changes | fix the clock and repeat | control time (`page.clock.setFixedTime`), inject the date |
+      | **Environment** | Fails in CI only, or when the machine is loaded; a third-party sandbox is slow | trace, CI logs, resource limits | health checks, sensible timeouts, retry budget *at the infrastructure level* |
+
+  - id: example
+    kind: example
+    concepts: [pw-par-outcomes-and-repeats, pw-par-flake-diagnosis]
+    title: "Real-world example: two refunds, one order - and a retry that charged twice"
+    body: |
+      **Two tests refund the same order.** A SandPay refund suite had two tests, "full refund" and "partial refund",
+      both using the order `ORD-TEST-1` that a setup script had created. Alone, each passed. With `fullyParallel`
+      on and two workers, one of them sometimes found the order already refunded and failed with "refund exceeds
+      remaining amount". The team added `retries: 2`: the failing test was retried, found the order in whatever
+      state the other test had left it, and passed or failed by chance. The fix was not a retry: each test now creates
+      its **own** order through the API in a fixture, with a reference no other test, worker, retry or earlier run
+      uses (Exercise 2 builds exactly that fixture). After the change the suite could run on six workers - and no
+      test needed `serial`.
+
+      **A retry that hid a double charge.** The pay test sends a payment to the (fictional) payments service. The
+      first request to a cold service is slow, so the test's client gave up after 100 ms and the test failed. The
+      retry sent the request again and got a fast answer: **flaky**, green. The ledger tells the rest. This is the
+      real output of the code in the code section, `--retries=1`:
+
+      ```text
+        ✘  1 tests/pay.spec.ts:6:1 › pay for order ord_7 (136ms)
+        ✓  2 tests/pay.spec.ts:6:1 › pay for order ord_7 (retry #1) (119ms)
+        ✘  3 tests/pay.spec.ts:15:1 › the customer was charged exactly once (69ms)
+        ✘  4 tests/pay.spec.ts:15:1 › the customer was charged exactly once (retry #1) (161ms)
+          Expected length: 1
+          Received length: 2
+          Received array:  [{"id": "ch_1", "order": "ord_7"}, {"id": "ch_2", "order": "ord_7"}]
+        1 failed
+        1 flaky
+      ```
+
+      The first, "timed out" request had reached the service and charged the customer; the retry charged again. The
+      "flaky" pay test is the symptom; the product bug is a payment endpoint that is not idempotent. Only the second
+      test - the invariant "charged exactly once" - exposed it. With an `Idempotency-Key` header (the same key for
+      the same logical payment, so the retry repeats the key) the service returns the first charge, the ledger holds
+      one entry, and the pay test is still flaky - **but harmlessly**:
+
+      ```text
+        ✘  1 tests/pay.spec.ts:6:1 › pay for order ord_7 (129ms)
+        ✓  2 tests/pay.spec.ts:6:1 › pay for order ord_7 (retry #1) (125ms)
+        ✓  3 tests/pay.spec.ts:15:1 › the customer was charged exactly once (68ms)
+        1 flaky
+        1 passed
+      ```
+
+      What a tester checks: not "did it go green" but "what happened to the money". Assert the invariant
+      (one charge, one refund, balances) in the same run that retries.
+
+  - id: code
+    kind: code
+    concepts: [pw-par-workers-and-shards, pw-par-outcomes-and-repeats, pw-par-flake-diagnosis]
+    title: "Code: settings, fixtures, commands and the demos that produced the outputs"
+    collapsed: true
+    body: |
+      **Settings** (illustrative excerpts of `playwright.config.ts` - the docs' own examples):
+
+      ```ts
+      import { defineConfig } from '@playwright/test';
+
+      export default defineConfig({
+        fullyParallel: true,                              // units become tests
+        workers: process.env.CI ? 2 : undefined,           // default: half the logical cores
+        retries: process.env.CI ? 1 : 0,
+        maxFailures: process.env.CI ? 10 : undefined,      // stop a broken suite early
+        failOnFlakyTests: Boolean(process.env.CI),         // added in 1.52: flaky fails the CI run
+        use: { trace: 'on-first-retry' },                  // evidence for the retry that explains the flake
+      });
+      ```
+
+      **Execution modes and locks** (illustrative):
+
+      ```ts
+      test.describe.configure({ mode: 'parallel' });                  // top of a file: every test is a unit
+
+      test.describe('journey', () => {
+        test.describe.configure({ mode: 'serial' });                  // one unit; a failure skips the rest
+        // ...
+      });
+
+      test('change the fraud threshold', { lock: 'fraud-rules' }, async () => {});   // 1.64: never overlaps
+      test('reset fraud rules', { lock: 'fraud-rules' }, async () => {});            // another test with the same lock
+      ```
+
+      **A worker-scoped and a test-scoped fixture** (the pattern of Exercise 2 - a worker namespace, then a reference
+      per test; the docs use `testInfo.workerIndex` the same way for per-worker database users):
+
+      ```ts
+      import { randomBytes } from 'node:crypto';
+      import { test as base } from '@playwright/test';
+
+      let sequence = 0;                                               // module state: one copy per worker process
+
+      export const test = base.extend<{ orderRef: string }, { namespace: string }>({
+        namespace: [
+          async ({}, use, workerInfo) => {
+            await use(`w${workerInfo.workerIndex}-${randomBytes(3).toString('hex')}`);
+          },
+          { scope: 'worker' },
+        ],
+        orderRef: async ({ namespace }, use) => {
+          sequence += 1;
+          await use(`ORD-${namespace}-${sequence}`);
+        },
+      });
+      ```
+
+      **Commands:**
+
+      ```bash
+      npx playwright test --list                                   # collect, do not run
+      npx playwright test --shard=1/3 --list                       # what shard 1 of 3 would run
+      npx playwright test --repeat-each=20 --workers=1 -g "refund" # measure the failure rate
+      npx playwright test --retries=1 --fail-on-flaky-tests        # retry, but still fail on flaky
+      npx playwright test --last-failed                            # only what failed last time
+      npx playwright test --max-failures=1                         # stop after the first failure
+      ```
+
+      **GitHub Actions sharding - from the docs, not run here** (the sharding guide's matrix; the report-merging
+      step is the next lesson's topic):
+
+      ```yaml
+      strategy:
+        fail-fast: false
+        matrix:
+          shardIndex: [1, 2, 3, 4]
+          shardTotal: [4]
+      steps:
+        # ... checkout, setup-node, npm ci, npx playwright install --with-deps
+        - run: npx playwright test --shard=${{ matrix.shardIndex }}/${{ matrix.shardTotal }}
+      ```
+
+      **Demo 1 - a shared order service and a racy test.** `order-service.mjs` settles every third order slowly -
+      counted across all workers, so the race is reproducible; `playwright.config.ts` starts it with `webServer`:
+
+      ```js
+      // order-service.mjs - every 3rd order created settles slowly (250 ms); the others in 20 ms
+      import { createServer } from 'node:http';
+
+      let created = 0;
+      const settled = new Set();
+
+      createServer((request, response) => {
+        const url = new URL(request.url ?? '/', 'http://x');
+        response.setHeader('content-type', 'application/json');
+        if (request.method === 'POST' && url.pathname === '/orders') {
+          created += 1;
+          const id = `ord_${created}`;
+          setTimeout(() => settled.add(id), created % 3 === 0 ? 250 : 20);
+          response.writeHead(201).end(JSON.stringify({ id }));
+        } else if (url.pathname.startsWith('/orders/')) {
+          const id = url.pathname.slice('/orders/'.length);
+          response.writeHead(200).end(JSON.stringify({ id, status: settled.has(id) ? 'SETTLED' : 'PENDING' }));
+        } else response.writeHead(404).end();
+      }).listen(4313, '127.0.0.1');
+      ```
+
+      ```ts
+      // playwright.config.ts
+      import { defineConfig } from '@playwright/test';
+
+      export default defineConfig({
+        testDir: 'tests',
+        reporter: [['list']],
+        webServer: { command: 'node order-service.mjs', url: 'http://127.0.0.1:4313/orders/none', reuseExistingServer: false },
+      });
+      ```
+
+      ```ts
+      // tests/settle.spec.ts
+      import { expect, test } from '@playwright/test';
+
+      const api = 'http://127.0.0.1:4313';
+
+      async function placeOrder(): Promise<string> {
+        const response = await fetch(`${api}/orders`, { method: 'POST' });
+        return ((await response.json()) as { id: string }).id;
+      }
+      async function statusOf(id: string): Promise<string> {
+        const response = await fetch(`${api}/orders/${id}`);
+        return ((await response.json()) as { status: string }).status;
+      }
+
+      test('pause then read', async () => {
+        const id = await placeOrder();
+        await new Promise((resolve) => setTimeout(resolve, 100)); // "it is usually settled by now"
+        expect(await statusOf(id)).toBe('SETTLED');
+      });
+
+      test('poll until settled', async () => {
+        const id = await placeOrder();
+        await expect.poll(() => statusOf(id)).toBe('SETTLED');
+      });
+      ```
+
+      **Output - measure the race.** `npx playwright test settle -g pause --workers=1 --repeat-each=6` (stack traces
+      trimmed):
+
+      ```text
+        ✓  1 tests/settle.spec.ts:15:1 › pause then read (176ms)
+        ✓  2 tests/settle.spec.ts:15:1 › pause then read (164ms)
+        ✘  3 tests/settle.spec.ts:15:1 › pause then read (155ms)
+        ✓  4 tests/settle.spec.ts:15:1 › pause then read (150ms)
+        ✓  5 tests/settle.spec.ts:15:1 › pause then read (150ms)
+        ✘  6 tests/settle.spec.ts:15:1 › pause then read (153ms)
+        2 failed
+        4 passed (7.0s)
+      ```
+
+      Repetitions 3 and 6 are the third and sixth orders - the slow ones. A failure rate of two in six, from a
+      counter. With `--retries=1` the same run reports the failed ones as flaky:
+
+      ```text
+        ✘  3 tests/settle.spec.ts:15:1 › pause then read (160ms)
+        ✓  4 tests/settle.spec.ts:15:1 › pause then read (retry #1) (155ms)
+        ...
+        ✘  6 tests/settle.spec.ts:15:1 › pause then read (214ms)
+        ✓  7 tests/settle.spec.ts:15:1 › pause then read (retry #1) (297ms)
+        2 flaky
+        4 passed (12.8s)
+      ```
+
+      The fix, `poll until settled`, twelve times (`--repeat-each=12`, one worker): `12 passed (22.3s)`. A passing
+      repeat run is evidence, and the next sections say how much.
+
+      **`--last-failed` and `--max-failures`** (a small file whose "partial refund" test fails while `BREAK=1`):
+
+      ```text
+      $ BREAK=1 npx playwright test refund-cases
+        ✓  1 tests/refund-cases.spec.ts:4:1 › refund of a full amount (5ms)
+        ✘  2 tests/refund-cases.spec.ts:5:1 › refund of a partial amount (8ms)
+        ✓  3 tests/refund-cases.spec.ts:8:1 › refund after capture window (5ms)
+        1 failed
+        2 passed (2.4s)
+      $ npx playwright test --last-failed
+      Running 1 test using 1 worker
+        ✓  1 tests/refund-cases.spec.ts:5:1 › refund of a partial amount (10ms)
+        1 passed (1.0s)
+      ```
+
+      ```text
+      $ npx playwright test settle -g pause --workers=1 --repeat-each=6 --max-failures=1
+        ✓  1 tests/settle.spec.ts:15:1 › pause then read (232ms)
+        ✓  2 tests/settle.spec.ts:15:1 › pause then read (198ms)
+        ✘  3 tests/settle.spec.ts:15:1 › pause then read (158ms)
+      Testing stopped early after 1 maximum allowed failures.
+        1 failed
+        3 did not run
+        2 passed (5.7s)
+      ```
+
+      Two observations from these runs. **Observed:** after a `--repeat-each=6` run, `--last-failed` on its own said
+      `Error: No tests found`; the stored ids carry the repeat, so it worked once `--repeat-each=6` was passed again -
+      and then those two repetitions *passed*, because a fresh service counted from 1. A re-run that passes does
+      not mean the flake is gone. **Observed:** a run with only flaky tests (`--retries=1`) exited 0; the same run
+      with `--fail-on-flaky-tests` exited 1.
+
+      **Demo 2 - `--list` and `--shard`.** Four files (`checkout` 6 tests, `refunds` 2, `catalog` 1, `login` 1),
+      `npx playwright test --list`:
+
+      ```text
+      Listing tests:
+        catalog.spec.ts:3:1 › catalog case 1
+        checkout.spec.ts:3:1 › checkout case 1
+        ... (checkout case 2 to 6)
+        login.spec.ts:3:1 › login case 1
+        refunds.spec.ts:3:1 › refunds case 1
+        refunds.spec.ts:4:1 › refunds case 2
+      Total: 10 tests in 4 files
+      ```
+
+      `--shard=1/2 --list` ends `Total: 7 tests in 2 files` (catalog and checkout); `--shard=2/2 --list` ends
+      `Total: 3 tests in 2 files` (login and refunds). With `fullyParallel: true`: 5 and 5. A mixed file shows how
+      units hold together: in a file with a `mode: 'parallel'` describe (four tests), a `serial` describe (three) and
+      a plain describe (three), next to a two-test `login.spec.ts`, `--shard=x/3 --list` printed:
+
+      ```text
+      shard 1/3: Total: 8 tests in 2 files     (login, the serial group and the plain group)
+      shard 2/3: Total: 0 tests in 0 files
+      shard 3/3: Total: 4 tests in 1 file      (the four parallel tests)
+      ```
+
+      Running `--shard=2/3` there ran nothing and exited 0. On the practice project, `--shard=1/3`, `2/3` and `3/3`
+      of the three exercise specs (17 tests, `fullyParallel` on) listed 6, 6 and 5 tests.
+
+      **Demo 3 - a payments service and the retry that charged twice** (the code behind the example):
+
+      ```js
+      // payments-service.mjs - the very first request is slow (300 ms); an Idempotency-Key repeats the first charge
+      import { createServer } from 'node:http';
+
+      const ledger = [];
+      const byKey = new Map();
+      let requests = 0;
+
+      createServer((request, response) => {
+        response.setHeader('content-type', 'application/json');
+        const url = new URL(request.url ?? '/', 'http://x');
+        if (request.method === 'GET' && url.pathname === '/ledger') {
+          response.writeHead(200).end(JSON.stringify(ledger));
+        } else if (request.method === 'POST' && url.pathname === '/payments') {
+          requests += 1;
+          const key = request.headers['idempotency-key'];
+          let charge = key ? byKey.get(key) : undefined;
+          if (!charge) {
+            charge = { id: `ch_${ledger.length + 1}`, order: url.searchParams.get('order') };
+            ledger.push(charge);
+            if (key) byKey.set(key, charge);
+          }
+          setTimeout(() => response.writeHead(201).end(JSON.stringify(charge)), requests === 1 ? 300 : 10);
+        } else response.writeHead(404).end();
+      }).listen(4313, '127.0.0.1');
+      ```
+
+      ```ts
+      // tests/pay.spec.ts - the same config shape as Demo 1, with payments-service.mjs as the webServer
+      import { expect, test } from '@playwright/test';
+
+      const api = 'http://127.0.0.1:4313';
+      const withKey = process.env.WITH_KEY === '1';
+
+      test('pay for order ord_7', async () => {
+        const response = await fetch(`${api}/payments?order=ord_7`, {
+          method: 'POST',
+          headers: withKey ? { 'Idempotency-Key': 'pay-ord_7' } : {},
+          signal: AbortSignal.timeout(100), // the client gives up after 100 ms
+        });
+        expect(response.status).toBe(201);
+      });
+
+      test('the customer was charged exactly once', async () => {
+        const ledger = (await (await fetch(`${api}/ledger`)).json()) as { order: string }[];
+        expect(ledger.filter((charge) => charge.order === 'ord_7')).toHaveLength(1);
+      });
+      ```
+
+      **Demo 4 - recorded timings from a report, for the shard planner** (Exercise 3's input). A JSON report has
+      one result per attempt; this script sums them per file. Run on the two-file project above
+      (`npx playwright test --reporter=json > report.json && node timings.mjs report.json`):
+
+      ```js
+      // timings.mjs
+      import { readFileSync } from 'node:fs';
+
+      const report = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+      const perFile = new Map();
+      const walk = (suite) => {
+        for (const spec of suite.specs ?? [])
+          for (const test of spec.tests)
+            for (const result of test.results)
+              perFile.set(spec.file, (perFile.get(spec.file) ?? 0) + result.duration);
+        for (const child of suite.suites ?? []) walk(child);
+      };
+      report.suites.forEach(walk);
+      console.log(JSON.stringify([...perFile].map(([file, ms]) => ({ file, ms })), null, 2));
+      ```
+
+      ```json
+      [
+        { "file": "a-statements.spec.ts", "ms": 1807 },
+        { "file": "b-labels.spec.ts", "ms": 3 }
+      ]
+      ```
+
+      **A planner on the exercise's 12 recorded files** (`support/par-timings.json`, 219.9 s in total), three
+      shards - dealing the files out in the given order, against slowest-first:
+
+      ```text
+      dealt in order: 83.8 s, 100.1 s, 36.0 s
+      slowest first : 72.2 s, 75.9 s, 71.8 s
+      ```
+
+      The pipeline finishes when the slowest shard does: 100.1 s against 75.9 s from the same files, with no
+      test touched.
+
+  - id: line-by-line
+    kind: line-by-line
+    concepts: [pw-par-workers-and-shards, pw-par-outcomes-and-repeats, pw-par-flake-diagnosis]
+    title: Why the important lines are written that way
+    body: |
+      | Line | Why |
+      |---|---|
+      | `--repeat-each=20 --workers=1` | one worker removes concurrency, so a failure here is a race or time problem in the test itself; the repeat count turns "sometimes" into a rate |
+      | `--repeat-each=20 --workers=4` | adds concurrency - a failure that only shows here is shared state or a collision |
+      | `created % 3 === 0 ? 250 : 20` in the order service | the slowness is a **counter**, so the race happens on every third order, in any environment; a flake you can cause on demand can be fixed and proved |
+      | `await expect.poll(() => statusOf(id)).toBe('SETTLED')` | waits for the *state*, with the docs' default polling intervals (100, 250, 500, 1000 ms) and a 5 s default timeout, so it takes as long as the service does |
+      | `retries: process.env.CI ? 1 : 0` | locally a failure should be loud; in CI one retry buys evidence (`on-first-retry` trace) without a retry storm |
+      | `failOnFlakyTests` / `--fail-on-flaky-tests` | a flaky test is a defect: the run is allowed to survive it, the pipeline is not |
+      | `namespace: [..., { scope: 'worker' }]` | the namespace is made once per worker, so every test in the worker shares it; module state (`sequence`) is also once per worker |
+      | `randomBytes(3)` beside `workerIndex` | `workerIndex` is unique inside one run only; the random tag keeps the same worker number in a later run from reusing a name |
+      | `ORD-${namespace}-${sequence}` | readable (you can see which worker made it), unique across tests, retries and repeats because `sequence` grows with every test |
+      | `Idempotency-Key: pay-ord_7` | the key belongs to the **logical payment**, so a retry of the same request repeats it and the service answers with the first charge |
+      | `expect(ledger...).toHaveLength(1)` | the invariant check - the thing a retry cannot be allowed to break |
+      | sort slowest first, then "shortest shard gets the next file" | big files are placed while there is still room to balance around them; small files fill the gaps |
+
+  - id: tests
+    kind: tests
+    concepts: [pw-par-workers-and-shards, pw-par-outcomes-and-repeats, pw-par-flake-diagnosis]
+    title: A test plan for a parallel refund suite
+    body: |
+      | ID | Check | Technique | Expected | Evidence |
+      |---|---|---|---|---|
+      | P1 | the suite passes with 1 worker and with 4 | run `--workers=1`, then `--workers=4` | same results | both reports |
+      | P2 | no test depends on another | run each test alone with `-g`, and the file in reverse title order | all pass | list of single runs |
+      | P3 | refund tests never share an order | `--repeat-each=5 --workers=4` against a ledger that rejects duplicate references | 0 duplicates | the ledger or a "reference already used" count |
+      | P4 | two refunds on one order are really exclusive | one test sends the second refund concurrently with the first (a real concurrency test, not an accident) | the second is rejected or idempotent; balance correct | API response and ledger |
+      | P5 | a retried payment is not charged twice | force a timeout on the client, retry with the same idempotency key | one charge | ledger count |
+      | P6 | the pipeline shows flaky tests | `--retries=1 --fail-on-flaky-tests` on a known-flaky test | exit code 1 | CI log |
+      | P7 | shards are balanced | list `--shard=x/y` for each x; compare recorded durations | slowest shard within a few percent of the average | timings JSON |
+      | P8 | an empty shard is harmless | `--shard=x/y` that holds no tests | exit 0 (observed above), but check why it is empty | run log |
+      | P9 | a fixed flake stays fixed | `--repeat-each=20` at 1 and at N workers after the fix | 0 failed, 0 flaky | both reports |
+
+      P4 is the one that belongs in the suite on purpose: a test that *wants* two parallel requests on one order
+      (inside a single test, with `Promise.all`) tests the product's concurrency rules. Two *unrelated* tests that
+      happen to refund the same order test nothing - they flake.
+
+  - id: mistakes
+    kind: mistakes
+    concepts: [pw-par-workers-and-shards, pw-par-outcomes-and-repeats, pw-par-flake-diagnosis]
+    title: Common mistakes and a debugging method
+    body: |
+      - **Adding `retries` to a flaky test to make CI green.** The test is now flaky *and* hidden; a payment retry can
+        repeat a side effect. Treat flaky as a defect with an owner and a date.
+      - **`page.waitForTimeout(3000)` as a fix.** The docs: "Tests that wait for time are inherently flaky." It is
+        too long on a fast machine, too short on a slow one, and it adds the delay to every run.
+      - **Reading with a non-retrying call and asserting once.** `textContent()`, `count()`, `isVisible()`
+        followed by `expect(value)` read the page *now*. Use `expect(locator)...` or `expect.poll`.
+      - **Fixed test data**: `ORD-TEST-1` in a suite that runs in parallel, repeats or retries. Derive references
+        per test.
+      - **Unique per test, not per run.** `ORD-${testInfo.testId}` (the docs' recipe) is unique across tests but is the
+        same on the next run - against a database that keeps rows it collides with last night's data. Add something
+        that changes per run, or clean up.
+      - **`serial` to "fix" order problems.** It hides coupling, turns one failure into many skips and retries the
+        whole group.
+      - **Counting tests, ignoring time, when sharding.** `--shard` balances counts. One 5-minute file is a unit no
+        shard can split; split the file or plan shards from recorded timings.
+      - **Treating "it passed on re-run" as fixed.** In the run above `--last-failed` passed both repetitions because
+        the counter started again. Reproduce, then prove with `--repeat-each`.
+      - **Trusting `--repeat-each` for worker-state bugs.** Observed: each repetition gets a fresh worker.
+      - **Ignoring the invariant.** A green payment test that never asks "how many charges?" can pass while the
+        customer is charged twice.
+
+      **Debugging method:** reproduce alone (`--repeat-each`, 1 worker) -> reproduce under concurrency (N workers) ->
+      read the trace of the failing attempt -> control the suspected cause with a counter, a gate or a fixed
+      clock -> fix -> prove with the same loop.
+
+  - id: tradeoffs
+    kind: tradeoffs
+    concepts: [pw-par-workers-and-shards, pw-par-outcomes-and-repeats, pw-par-flake-diagnosis]
+    title: Trade-offs
+    body: |
+      | Choice | Gains | Costs |
+      |---|---|---|
+      | `fullyParallel: true` | best balance and speed | every test must own its data; exposes hidden sharing at once |
+      | file-level parallelism (default) | tests in a file may share setup safely | a big file is a big unit; shards uneven |
+      | `serial` | explicit dependency, shared page across steps | one failure skips the rest; whole group retried; discouraged by the docs |
+      | `lock` | serialises only the tests that must be | a hot lock becomes a bottleneck; added in 1.64 |
+      | more workers | faster on a big machine | more CPU and memory pressure; timing-sensitive tests flake; the sandbox may rate-limit |
+      | sharding | near-linear speed-up across machines | merging reports; uneven shards; machine start-up cost |
+      | `retries` | keeps a pipeline moving; produces the evidence (trace on first retry) | hides flakes and repeated side effects; longer runs |
+      | `retryStrategy: 'isolated'` (1.62) | a retry is not disturbed by the rest | total time grows |
+      | `--repeat-each` | measures a failure rate quickly | not a proof; fresh workers (observed), so no cross-run worker state |
+      | `maxFailures` | saves CI minutes on a broken build | you see fewer failures per run |
+      | planning shards by timing | balances by what costs time | needs recorded timings kept current; adds a build step |
+
+  - id: summary
+    kind: summary
+    title: Summary and quick reference
+    body: |
+      - Default: files run in parallel, tests inside a file run in order in one worker. `fullyParallel` or
+        `mode: 'parallel'` makes tests the units. Workers default to half the logical cores.
+      - A failure retires the worker: new `workerIndex`, same `parallelIndex`. Worker fixtures and module state are per
+        worker process; test fixtures are per test.
+      - `serial` is rare (a failure skips the rest, the group retries together); `lock` (1.64) serialises only the
+        tests that share a name.
+      - `--shard=x/y` splits the units. It balances **test counts**, not time, and never splits a unit: keep files
+        small, use `fullyParallel`, or plan shards from timings. Check shards with `--list`.
+      - Outcomes: passed, failed, flaky (failed then passed on retry). A flaky-only run exits 0 unless
+        `--fail-on-flaky-tests` / `failOnFlakyTests`.
+      - `--repeat-each=N` measures a failure rate (each repetition got a fresh worker here); `--last-failed` re-runs
+        failures; `--max-failures N` stops early.
+      - Classify flakes: race, shared state, data collision, order, time, environment. Reproduce with a counter or a
+        gate, fix the cause, prove with `--repeat-each` at 1 and at N workers.
+      - Never fix a flake with a retry or `waitForTimeout`. Assert the money invariant (one charge, one refund) in
+        every payment test that can be retried.
+
+exercises:
+  - id: default-parallelism
+    type: mcq
+    concept: pw-par-workers-and-shards
+    skill: recognition
+    title: What runs in parallel by default?
+    prompt: |
+      A project has the default configuration (`fullyParallel` is off) and four workers are available. It has three
+      spec files with 10, 2 and 2 tests. What runs in parallel?
+    options:
+      - id: all-tests
+        text: "All 14 tests are spread across the four workers, so the first file's tests run in separate processes"
+        feedback: "That is `fullyParallel` or `mode: 'parallel'`. By default a file is not split between workers."
+      - id: files-parallel
+        text: "Files can run in different workers; the ten tests of the first file run in order in one worker"
+        feedback: Correct - the default unit of parallelism is the file, and tests inside a file run in order in the same worker.
+      - id: files-serial
+        text: "The files run one after another, with the tests inside each file spread over the available workers"
+        feedback: Backwards - files are the parallel units by default, and tests in one file are ordered.
+      - id: one-worker
+        text: "Everything runs in a single worker unless --workers or a config value says otherwise"
+        feedback: The default is half of the logical CPU cores, not one.
+    correct: [files-parallel]
+    hints:
+      - What is the smallest thing a worker takes from the queue by default?
+    solution: |
+      **Files are the units.** Three files can occupy three workers; the 10-test file runs its tests in order in one
+      worker. To use the fourth worker you would opt into parallel tests (`fullyParallel` or
+      `test.describe.configure({ mode: 'parallel' })`) - and then the tests must be independent.
+    followUp: |
+      With `fullyParallel` on, how many units are there? How many would a 14-test, 4-file suite give with `--shard=1/2`?
+
+  - id: shard-imbalance
+    type: mcq
+    concept: pw-par-workers-and-shards
+    skill: application
+    title: One big file and two shards
+    prompt: |
+      `fullyParallel` is off. The suite has four files with 20, 2, 2 and 2 tests, and CI runs `--shard=1/2` and
+      `--shard=2/2` on two machines. What do you expect, and why?
+    options:
+      - id: even-split
+        text: "13 tests on each machine, because Playwright divides the 20-test file between the two shards"
+        feedback: Without `fullyParallel` the unit is the file - a 20-test file stays whole.
+      - id: file-split
+        text: "One machine gets the whole 20-test file and the other gets the three small files, 6 tests in all"
+        feedback: Correct - file-level granularity, so the shards follow the file sizes. Make the tests parallel-safe and use `fullyParallel`, or split the file.
+      - id: error
+        text: "The run fails with an error, because Playwright requires every shard to hold the same number of tests"
+        feedback: Sharding never fails for imbalance; it just produces uneven slices.
+      - id: more-workers
+        text: "The imbalance disappears if you raise workers, because each shard then has more processes to share the file"
+        feedback: Workers run the units a shard received; they cannot take units from another shard or split a file.
+    correct: [file-split]
+    hints:
+      - The docs say Playwright can only shard tests that can be run in parallel.
+      - Which units does the default configuration give?
+    solution: |
+      **20 and 6.** The docs: without `fullyParallel`, entire files are assigned to shards, so "the number of tests per
+      file can greatly influence shard distribution". The cures are `fullyParallel: true` (if the tests are
+      independent), splitting the big file, or planning shards from timings (Exercise 3).
+    followUp: |
+      The 20-test file is split into two files of 10. Is the plan now balanced by time? What would you check?
+
+  - id: serial-failure
+    type: mcq
+    concept: pw-par-workers-and-shards
+    skill: application
+    title: A serial group and one retry
+    prompt: |
+      A file uses `test.describe.configure({ mode: 'serial' })` with three tests: capture, refund, ledger check. With
+      `--retries=1`, the refund test fails on its first attempt. What happens?
+    options:
+      - id: only-refund
+        text: "Only the refund test is retried; the ledger check runs afterwards in the same worker"
+        feedback: That is default mode - tests retried independently. Serial retries the group together.
+      - id: group-retried
+        text: "The ledger check is skipped, then all three tests run again together in a new worker"
+        feedback: Correct - serial skips the rest after a failure and retries the whole group from the start.
+      - id: abort
+        text: "The whole run stops at the first failure and nothing is retried"
+        feedback: That would be `--max-failures=1`; serial only affects its own group.
+      - id: skipped
+        text: "The ledger check fails too, because it ran against the failed refund"
+        feedback: Tests after a failure in a serial group are skipped, not executed.
+    correct: [group-retried]
+    hints:
+      - What does the docs say about retrying a serial group?
+    solution: |
+      **Skipped, then the group is retried together.** In the run above: capture passes, refund fails, the ledger check
+      is `-` skipped; the retry runs all three and they pass, so the refund is reported flaky. This is why the docs call
+      serial "not recommended" - each test should set up what it needs and be retriable alone.
+    followUp: |
+      Rewrite the three tests so each creates its own paid order in a fixture. Which mode do you need now?
+
+  - id: fixture-scope
+    type: mcq
+    concept: pw-par-workers-and-shards
+    skill: application
+    title: One test user per worker
+    prompt: |
+      Your tests need a database user that is created once per worker process, named so that two workers never share
+      it, and deleted when the worker finishes. Which is the documented way?
+    options:
+      - id: module-global
+        text: "A `let user` at the top of the spec file, created by the first test, so all workers share it"
+        feedback: Workers are separate processes; each loads its own copy of the file. A module variable is per worker - and there is no sharing.
+      - id: test-fixture
+        text: "A test-scoped fixture that creates the user before each test and deletes it after each test"
+        feedback: That works but creates a user per test, not per worker - slower, and not what was asked.
+      - id: worker-fixture
+        text: "A worker-scoped fixture that names the user with `testInfo.workerIndex` and deletes it after `use`"
+        feedback: Correct - it is the pattern in the parallelism guide, and the worker fixture is torn down when the worker is.
+      - id: before-all
+        text: "`test.beforeAll` in every spec file, because beforeAll runs exactly once for the whole suite"
+        feedback: "`beforeAll` is not once per suite - it runs in each worker that runs the file (and, in parallel mode, for each test)."
+    correct: [worker-fixture]
+    hints:
+      - Which lifetime matches "once per worker process"?
+    solution: |
+      **A worker-scoped fixture.** `[async ({}, use, workerInfo) => {...}, { scope: 'worker' }]` creates the user with
+      `workerInfo.workerIndex` in the name, hands it to the tests with `use`, and deletes it after `use` returns when
+      the worker ends. Add a random run tag if the user must also be unique across runs.
+    followUp: |
+      A worker is replaced after a failure. Does the replacement reuse the old user name? What does that mean for
+      cleanup?
+
+  - id: worker-index
+    type: mcq
+    concept: pw-par-workers-and-shards
+    skill: recall
+    title: Indices after a failure
+    prompt: |
+      With `workers: 2`, the worker with `parallelIndex` 1 (and `workerIndex` 1) runs a test that fails. The runner
+      starts a replacement worker for the next tests. Which indices does it have?
+    options:
+      - id: same-both
+        text: "`workerIndex` 1 and `parallelIndex` 1, as the old worker"
+        feedback: The old process was discarded; the new one has a different `workerIndex`.
+      - id: new-worker-same-parallel
+        text: "`workerIndex` 2 and `parallelIndex` 1"
+        feedback: Correct - `workerIndex` is unique per process, `parallelIndex` is the slot between 0 and workers - 1 and is reused.
+      - id: both-new
+        text: "`workerIndex` 2 and `parallelIndex` 2"
+        feedback: "`parallelIndex` never exceeds `workers - 1`, so with two workers it is 0 or 1."
+      - id: reset
+        text: "`workerIndex` 0 and `parallelIndex` 0, because the pool restarts"
+        feedback: Only the failed worker is replaced; the other keeps running with its indices.
+    correct: [new-worker-same-parallel]
+    hints:
+      - One index identifies a process, the other a slot.
+    solution: |
+      **`workerIndex` 2, `parallelIndex` 1** - exactly what the run above printed for refund D. Use `parallelIndex` to pick
+      from a small pool (ports, schemas) and `workerIndex` for a name that is unique within a run.
+    followUp: |
+      Which of the two would you put in a user name? Which would collide in a second run?
+
+  - id: lock-choice
+    type: mcq
+    concept: pw-par-workers-and-shards
+    skill: application
+    title: Tests that share a setting
+    prompt: |
+      Three tests in three different files all change the same global account setting, so they must not overlap. The rest
+      of the suite should stay fully parallel. Which is the best fit in Playwright 1.64?
+    options:
+      - id: serial-file
+        text: "Put the three tests in one file and mark that file serial, so they run in order"
+        feedback: Moves them into one unit, but also makes them dependent - a failure skips the others - and restructures the suite for a scheduling reason.
+      - id: one-worker
+        text: "Set `workers: 1` for the whole run so that no two tests ever run at the same time"
+        feedback: Solves it by giving up all parallelism for a three-test problem.
+      - id: named-lock
+        text: "Give the three tests the same named lock, for example `{ lock: 'account-settings' }`"
+        feedback: Correct - tests with a shared lock never run at the same time, across files, workers and projects, and everything else stays parallel.
+      - id: default-mode
+        text: "Set `mode: 'default'` on each describe so the tests in each file run one after another"
+        feedback: Default mode orders tests inside one file only; it does nothing about tests in other files.
+    correct: [named-lock]
+    hints:
+      - The docs describe a feature for "a shared resource that does not support concurrent access".
+    solution: |
+      **A named lock.** In the demo above, three tests with `lock: 'account-settings'` printed start/end pairs that never
+      interleaved, while an unrelated test ran alongside the first. `lock` was added in 1.64 - on an older version use a
+      single `serial` file or a different design.
+    followUp: |
+      Why is it better still to give each test its own account, and when is a lock the honest answer?
+
+  - id: flaky-meaning
+    type: mcq
+    concept: pw-par-outcomes-and-repeats
+    skill: recognition
+    title: What does flaky mean in the report?
+    prompt: |
+      With `--retries=2`, a test fails on its first run and its first retry, then passes on the second retry. How does
+      Playwright Test categorise it?
+    options:
+      - id: passed
+        text: "Passed, because the last attempt of the test passed"
+        feedback: "\"Passed\" is reserved for tests that passed on the first run."
+      - id: failed
+        text: "Failed, because it failed twice before it passed"
+        feedback: "\"Failed\" means it failed on the first run and on every retry."
+      - id: flaky
+        text: "Flaky - it failed on the first run and passed on a retry"
+        feedback: Correct - that is the docs' definition. The run can still exit 0, so the flake is easy to miss.
+      - id: skipped
+        text: "Skipped, because the later attempts replaced the result of the first run"
+        feedback: Skipped tests did not run; retried tests ran at least twice.
+    correct: [flaky]
+    hints:
+      - Look at the docs' three categories.
+    solution: |
+      **Flaky.** "flaky - tests that failed on the first run, but passed when retried." Observed here: a run whose only
+      problem was flaky tests exited 0, and `--fail-on-flaky-tests` turned it into exit 1.
+    followUp: |
+      Your report says "2 flaky" every night. Whose job is it, and what would you add to the pipeline?
+
+  - id: repeat-evidence
+    type: mcq
+    concept: pw-par-outcomes-and-repeats
+    skill: analysis
+    title: Twenty clean runs
+    prompt: |
+      Before the fix, `--repeat-each=6 --workers=1` failed 2 of 6 times. After the fix, `--repeat-each=20 --workers=1`
+      passes 20 of 20. What do you conclude, and what do you still do?
+    options:
+      - id: proof
+        text: "It is proven fixed: twenty clean runs show that the cause is gone for good"
+        feedback: A pass is not a proof; it is evidence whose strength depends on the old failure rate.
+      - id: nothing
+        text: "Nothing - a test that can pass by luck proves nothing, so repeat runs are useless as evidence"
+        feedback: Repeat runs are strong evidence against a high failure rate. If it failed one time in three, 20 clean runs by luck have a chance of about 0.0003.
+      - id: strong-evidence
+        text: "Strong evidence against the old rate; also repeat with several workers, as shared state needs concurrency"
+        feedback: Correct - the repeat proves the race is gone at one worker, and the multi-worker run checks the other cause class.
+      - id: retries
+        text: "It only counts if retries were enabled during the repeats, since retries show whether the test recovers"
+        feedback: Retries would turn failures into flaky results and weaken the measurement - run repeats with `--retries=0`.
+    correct: [strong-evidence]
+    hints:
+      - What is the chance of 20 clean runs if each run failed with probability one in three?
+      - Which other causes does a single-worker run not exercise?
+    solution: |
+      **Strong evidence, not proof.** With a one-in-three failure rate, `(2/3)^20` is about 0.0003, so luck is
+      implausible. But `--workers=1` cannot show a collision between parallel tests; run `--repeat-each` with the CI
+      worker count too, and with retries off.
+    followUp: |
+      The old failure rate was 1 in 50. How many clean runs would you want, and what does that tell you about hunting
+      rare flakes?
+
+  - id: retry-hides-charge
+    type: mcq
+    concept: pw-par-outcomes-and-repeats
+    skill: analysis
+    title: Green on retry, two charges in the ledger
+    prompt: |
+      A pay test fails on its first attempt (the client timed out after 100 ms), passes on the retry, and is reported
+      flaky. A second test then fails: it expects one charge for the order and the ledger shows two. What does the
+      evidence show?
+    options:
+      - id: slow-test
+        text: "The pay test needs a longer client timeout, and the ledger test is a separate, unrelated problem"
+        feedback: A longer client timeout hides the symptom; the ledger shows the first request had already charged the customer.
+      - id: duplicate-charge
+        text: "The retry re-sent a payment the service had already processed, so the endpoint is not idempotent"
+        feedback: Correct - the fix belongs in the product (idempotency keys), and the invariant stays in the tests.
+      - id: ledger-bug
+        text: "The ledger endpoint returns stale data, so the count of two charges is simply wrong"
+        feedback: Nothing in the evidence points to the ledger; its two entries have different charge ids, which are two charges.
+      - id: remove-retries
+        text: "The retries setting caused the second charge, so the product itself is behaving correctly"
+        feedback: The retry only repeated what a real client or user would do after a timeout. The service allowed it.
+    correct: [duplicate-charge]
+    hints:
+      - Which request produced `ch_1`, and which produced `ch_2`?
+    solution: |
+      **A duplicate charge from a re-sent request.** Confirm by checking that both entries carry the same order and
+      different charge ids, then repeat with an `Idempotency-Key` header: one entry. The lesson on
+      [idempotency keys](#/lesson/idempotency-keys) covers the contract.
+    followUp: |
+      The service now returns 409 for the retry instead of the first charge. Is the test still flaky? Is the product
+      correct?
+
+  - id: classify-cause
+    type: mcq
+    concept: pw-par-flake-diagnosis
+    skill: analysis
+    title: Which class of flake?
+    prompt: |
+      A refund test never fails alone, even with `--repeat-each=20 --workers=1`. With `--workers=4` it fails about one run
+      in four, and the failing runs say "order already refunded". The order reference is a constant. What is the most
+      likely cause class and the first fix?
+    options:
+      - id: autowait
+        text: "An auto-wait gap, fixed by adding a web-first assertion before the refund click"
+        feedback: An auto-wait gap would also fail alone in a loop; this one only fails under concurrency.
+      - id: shared-data
+        text: "A data collision between parallel tests - each test needs its own reference"
+        feedback: Correct - it needs another test (another worker) touching the same record, and the constant reference is the shared record.
+      - id: clock
+        text: "Time dependence, fixed by pinning the clock with page.clock.setFixedTime"
+        feedback: Nothing here depends on the date or time; the failure depends on the worker count.
+      - id: environment
+        text: "A slow CI machine, fixed by raising the test and action timeouts"
+        feedback: A timeout does not explain "order already refunded", and the failure rate follows the number of workers.
+    correct: [shared-data]
+    hints:
+      - Which of the three runs (alone, loop, four workers) is the one that fails?
+    solution: |
+      **Data collision / shared state.** The discriminating observation is: fine with 1 worker, fails with 4. Fix with a
+      per-test order reference (Exercise 2), and prove it with `--repeat-each` at 4 workers.
+    followUp: |
+      How would you tell this from order dependence, where the failure depends on which test ran before it?
+
+  - id: sleep-fix
+    type: mcq
+    concept: pw-par-flake-diagnosis
+    skill: application
+    title: The proposed fix
+    prompt: |
+      A test clicks Pay, then reads the order status once and asserts `SUCCEEDED`. It fails about one run in ten. A
+      colleague proposes `await page.waitForTimeout(3000)` before the read. What is the best response?
+    options:
+      - id: sleep
+        text: "Accept it, because three seconds is longer than the sandbox has ever needed to settle"
+        feedback: It is a guess; it fails on a slow day, wastes three seconds on every fast day, and the docs call it discouraged.
+      - id: retries
+        text: "Add retries: 3 for this one test, so that a slow sandbox no longer fails the build"
+        feedback: Hides the race and costs a rerun; a payment retry may even repeat a side effect.
+      - id: web-first
+        text: "Wait for the state with a web-first assertion or expect.poll on the order status"
+        feedback: Correct - the test then takes as long as the page or service does, and fails only when the state really never arrives.
+      - id: skip
+        text: "Mark the test fixme until the sandbox is faster, then bring it back into the suite"
+        feedback: Skipping removes the coverage of a payment flow; the cause is in the test, not the sandbox.
+    correct: [web-first]
+    hints:
+      - What does the page give you that says "the payment is done"?
+    solution: |
+      **Wait for the state, not for time.** `await expect(page.getByTestId('order-status')).toHaveText('SUCCEEDED')`, or
+      for API-only checks `expect.poll(() => statusOf(id)).toBe('SETTLED')`. Prove it with the controlled slow order
+      (the every-third-order service) and `--repeat-each`.
+    followUp: |
+      The status goes PENDING first and may end FAILED. What should the assertion wait for?
+
+  - id: order-diagnosis
+    type: order
+    concept: pw-par-flake-diagnosis
+    skill: application
+    title: Put the diagnosis in order
+    prompt: |
+      A test passed on retry in last night's pipeline. Put the steps of a sound diagnosis in order.
+    items:
+      - id: evidence
+        text: Read the report and the first-attempt trace; note the error, the attempt and the worker, without changing the test
+      - id: alone
+        text: Reproduce alone with --repeat-each=20 --workers=1 and count the failures
+      - id: concurrent
+        text: Repeat with several workers and with the whole file to see whether it needs company to fail
+      - id: classify
+        text: Classify the cause - race, shared state, data collision, order, time or environment
+      - id: control
+        text: Control the suspected cause in a fixture (a counter, a gate or a fixed clock) so it fails every time
+      - id: fix
+        text: Fix the cause, then prove it with --repeat-each at one and at several workers with retries off
+    hints:
+      - Evidence before experiments; experiments before a fix; a fix before the proof.
+      - Which step needs the failure to happen on demand?
+    solution: |
+      **Evidence, reproduce alone, reproduce with company, classify, control, fix and prove.** The loop is the skill:
+      each step narrows the class (alone vs concurrent separates races from sharing), and a cause you can switch on
+      makes the proof meaningful.
+
+  - id: debug-fixed-reference
+    type: debug
+    concept: pw-par-flake-diagnosis
+    skill: analysis
+    title: The refund that fails with company
+    prompt: |
+      This suite runs with `fullyParallel` and four workers. Another file has a test that also refunds
+      the order created here. Click the line that makes the test flaky.
+    language: typescript
+    code: |
+      test('partial refund leaves the rest refundable', async ({ page, request }) => {
+        const orderRef = 'ORD-TEST-1';
+        await request.post('/api/orders', { data: { reference: orderRef, amountMinor: 5000 } });
+        await page.goto(`/orders/${orderRef}`);
+        await page.getByRole('button', { name: 'Refund 20.00' }).click();
+        await expect(page.getByTestId('refunded-total')).toHaveText('20.00');
+        await expect(page.getByTestId('remaining')).toHaveText('30.00');
+      });
+    correctLines: [2]
+    lineNotes:
+      - line: 3
+        note: Creating the order through the API is right - the problem is the shared reference it uses.
+      - line: 6
+        note: A web-first assertion already waits for the page, so this is not the race; the shared record is.
+    hints:
+      - Which line would two parallel tests have in common?
+      - What does a unique reference have to be unique across?
+    solution: |
+      **Line 2.** A constant reference means every worker, repeat and run uses the same order: the second creation is
+      rejected or the second refund finds an already refunded order. Derive the reference in a fixture - per worker
+      namespace plus a per-test sequence - so it is unique across tests, retries, repeats and runs.
+    followUp: |
+      The backend lets you create an order with a unique reference only once per day. How do the fixture and the cleanup
+      change?
+
+  - id: short-retry-green
+    type: short
+    concept: pw-par-outcomes-and-repeats
+    skill: analysis
+    title: "It is green on retry, ship it"
+    prompt: |
+      A teammate says: "The refund test is flaky but it passes on retry, so the build is green - ship." Reply in a few
+      sentences: what does flaky mean, what can a retry hide in a payments flow, and which settings or practices make
+      flaky tests visible instead of silent?
+    hints:
+      - Think about what a retried request does to a ledger.
+      - Which flag fails the run on a flaky test?
+    modelAnswer: |
+      Flaky means the test failed on its first run and passed on a retry - its result changed with no change to the code.
+      The build is green because the retry succeeded, but the cause is still there. In a payments flow a retry may
+      repeat a side effect: a re-sent payment or refund can charge or refund twice, and only an invariant check (one
+      charge, correct balance) would notice. To make flakes visible: `--fail-on-flaky-tests` / `failOnFlakyTests` in CI,
+      the flaky count in the report and an alert on it, `trace: 'on-first-retry'` so the first failure is explained, and
+      an owner and deadline for every flaky test. Repeat with `--repeat-each` to measure and later to prove the fix.
+    rubric:
+      - Defined flaky as failed on the first run and passed on a retry
+      - Named a payment side effect that a retry can repeat, such as a double charge or double refund
+      - Named a way to make flaky tests visible, such as --fail-on-flaky-tests, the flaky count or an alert
+      - Said the cause must be fixed and proved, for example with --repeat-each
+    solution: |
+      The point to land: **green on retry is a symptom report, not a verdict.** Name the owner, measure the rate, fix the
+      cause, prove it, and fail the pipeline on new flakes.
+    followUp: |
+      Where does `maxFailures` fit? When is stopping early the right call and when does it hide information?
+
+  - id: testdesign-prove-fix
+    type: testdesign
+    concept: pw-par-flake-diagnosis
+    skill: application
+    title: Prove a flaky refund test is fixed
+    prompt: |
+      A refund test was flaky: it failed about one run in four with "order already refunded" whenever the suite ran on
+      four workers. You changed it to create its own order with a unique reference. Design the check that proves the
+      flake is gone: preconditions, steps, expected result and evidence.
+    hints:
+      - Which runs failed before? Reproduce that combination.
+      - What would still hide a collision - retries, one worker, a clean ledger?
+    modelAnswer: |
+      - Preconditions: retries off (`--retries=0`); the ledger or database is in the state it has in CI (not freshly
+        wiped for this run); the old failing command is known (`--workers=4`).
+      - Steps: (1) `npx playwright test refund.spec.ts --repeat-each=20 --workers=4`; (2) the same with the whole
+        suite so other tests run beside it; (3) two runs back to back within the data lifetime, to catch leftovers from
+        the earlier run; (4) one run with `--workers=1` for completeness.
+      - Expected: 0 failed and 0 flaky in every run; no "already used" or "already refunded" errors; no leftover orders
+        with the old fixed reference.
+      - Evidence: the four reports with their counts, the exact commands, the ledger listing showing unique references
+        per test, and - as a guard - the pipeline run with `--fail-on-flaky-tests`.
+    rubric:
+      - Reproduced the combination that used to fail (several workers), not only one worker
+      - Turned retries off so the proof is not masked
+      - Included a second run or repeats to catch collisions with earlier data
+      - Stated expected results as counts (0 failed, 0 flaky) and named evidence such as the report and the ledger
+    solution: |
+      Reproduce the **old failing condition** and make it harder (repeats, neighbours, a second run), with retries off. The
+      evidence is counts and the ledger, not "it passed once".
+    followUp: |
+      The same test now fails once in a hundred runs with "timeout". Which class do you suspect first and which command
+      do you run?
+
+  - id: interview-speed-and-flakes
+    type: interview
+    concept: pw-par-workers-and-shards
+    skill: application
+    title: "Interview: a 45-minute suite and 3% random failures"
+    prompt: |
+      **Interviewer:** "Our Playwright suite takes 45 minutes on one CI machine and about 3% of runs fail for no clear
+      reason. The team wants it under 10 minutes and trustworthy. How do you approach it?"
+    hints:
+      - Separate speed from reliability, but note that they are linked.
+      - What do you measure first?
+    modelAnswer: |
+      Measure first: per-file and per-test durations from a JSON report, the worker count, which tests are flaky and how
+      often. For speed: make tests independent (own data, no ordering), enable `fullyParallel`, choose workers for the
+      machine, and shard across CI jobs - checking balance with `--list` and recorded timings, because `--shard` balances
+      test counts and cannot split a file; plan shards from timings or split big files. Merge the blob reports. For
+      reliability: treat the 3% as flaky tests, not noise - reproduce each with `--repeat-each` alone and under
+      concurrency, classify (race, shared state, collisions, order, time, environment), fix the cause with web-first
+      assertions, per-test data and fixed clocks, never with sleeps; use `on-first-retry` traces, one retry at most in CI,
+      and `--fail-on-flaky-tests` so new flakes are visible. In payments flows add invariant checks (one charge, one
+      refund) because a retry can hide a duplicate.
+    followUps:
+      - How would you rebalance shards when one file takes 12 of the 45 minutes?
+      - A test only fails when it runs after another file. How do you prove order dependence, and what do you change?
+      - Where would you use a `lock`, and where would you refuse to?
+    rubric:
+      - Started by measuring timings and flaky rates
+      - Made tests independent before adding parallelism
+      - Explained that sharding balances counts or files, not time, and named a remedy
+      - Described classifying and reproducing flakes with --repeat-each, not retrying them away
+      - Mentioned a payments risk such as a retry repeating a charge, with an invariant check
+    solution: |
+      Strong answers keep **speed** (units, workers, shards) and **trust** (isolation, classification, proof) together:
+      parallelism is the pressure test for isolation.
+
+  - id: settled-reads-pw
+    type: coding
+    concept: pw-par-flake-diagnosis
+    skill: application
+    title: Make racy reads deterministic
+    prompt: |
+      `exercises/parallel/par-settled-reads.ts` has four helpers that read the shop right after acting - the catalog,
+      a sort, an "Add to cart", and a retry after a failed load. The shop does its work later (a minimum loading
+      time, a re-render delay, a fake server call), so each read sees the old page, every time. Rewrite the helpers
+      to wait for the signal the page gives (the list's `aria-busy` becoming `false`, the cart badge showing the new
+      count) and then read. No `waitForTimeout` and no timers; the last spec test scans the file for them.
+    project: playwright
+    files:
+      - exercises/parallel/par-settled-reads.ts
+    test: tests/parallel/par-settled-reads.spec.ts
+    command: npx playwright test tests/parallel/par-settled-reads.spec.ts --repeat-each=3
+    hints:
+      - "`expect(page.getByTestId('product-list')).toHaveAttribute('aria-busy', 'false')` is the signal that the list is ready."
+      - After a click or `selectOption` the shop sets `aria-busy` to true at once, so waiting for false afterwards is safe.
+      - "For the cart badge read the number before the click, click, then `expect(badge).toHaveText(String(before + 1))`."
+    modelAnswer: |
+      ```ts
+      async function listIdle(page: Page): Promise<void> {
+        await expect(page.getByTestId('product-list')).toHaveAttribute('aria-busy', 'false');
+      }
+      export async function catalogNames(page: Page): Promise<string[]> {
+        await listIdle(page);
+        return page.getByTestId('product-name').allTextContents();
+      }
+      export async function addAndCount(page: Page, sku: string): Promise<number> {
+        const badge = page.getByTestId('cart-count');
+        const before = Number(await badge.textContent());
+        await page.getByTestId(`add-to-cart-${sku}`).click();
+        await expect(badge).toHaveText(String(before + 1));
+        return before + 1;
+      }
+      ```
+    rubric:
+      - Every test in par-settled-reads.spec.ts passes
+      - Each helper waits for a signal from the page (aria-busy or the badge text) before it reads
+      - No waitForTimeout, setTimeout or polling loops of your own
+      - You can say why the fourth test counts the requests, and which class of flake this fixes
+    solution: |
+      The tests control the order of events: the first `products.json` request fails (a counter in the route), and every
+      stub read happens while the shop is still busy - so the stub fails on every run, and the solution passes on every
+      run, with `--repeat-each=3` and with any number of workers. Reference: `solutions/parallel/par-settled-reads.ts`.
+    followUp: |
+      Replace the badge check in `addAndCount` with `page.waitForResponse`. Which signal is closer to what the user sees,
+      and which is more robust to a redesign?
+
+  - id: order-refs-pw
+    type: coding
+    concept: pw-par-flake-diagnosis
+    skill: application
+    title: Unique order references for parallel tests
+    prompt: |
+      Refund tests create an order with a reference. `support/par-ledger.ts` is a shared "database" with a unique
+      index on the reference. In `exercises/parallel/par-order-refs.ts` implement two fixtures: a worker-scoped
+      `namespace` that is unique to the worker process (and never reused by another worker, even in a later run), and
+      a test-scoped `orderRef` of the form `ORD-<namespace>-<n>` that is new for every test, retry and repeat. Check it
+      with `--repeat-each=3 --workers=3`.
+    project: playwright
+    files:
+      - exercises/parallel/par-order-refs.ts
+    test: tests/parallel/par-order-refs.spec.ts
+    command: npx playwright test tests/parallel/par-order-refs.spec.ts --repeat-each=3 --workers=3
+    hints:
+      - "A worker fixture is `namespace: [async ({}, use, workerInfo) => { ... }, { scope: 'worker' }]` - `workerInfo.workerIndex` is available."
+      - "`workerIndex` repeats in the next run; add a random tag (`randomBytes(3).toString('hex')`) so a later run cannot reuse the name."
+      - "A module-level `let sequence = 0` is one copy per worker process; increment it in the test fixture before `use`."
+    modelAnswer: |
+      ```ts
+      let sequence = 0;
+      export const test = base.extend<RefundFixtures, RefundWorkerFixtures>({
+        namespace: [
+          // eslint-disable-next-line no-empty-pattern
+          async ({}, use, workerInfo) => {
+            await use(`w${workerInfo.workerIndex}-${randomBytes(3).toString('hex')}`);
+          },
+          { scope: 'worker' },
+        ],
+        orderRef: async ({ namespace }, use) => {
+          sequence += 1;
+          await use(`ORD-${namespace}-${sequence}`);
+        },
+      });
+      ```
+    rubric:
+      - Every test in par-order-refs.spec.ts passes, also with --repeat-each=3 --workers=3
+      - namespace is a worker-scoped fixture and orderRef is test-scoped
+      - Unique across workers and across runs (a run tag, not only workerIndex or parallelIndex)
+      - You can explain why testInfo.testId alone is not enough here
+    solution: |
+      With the stub (`'ORD-1001'` for everyone) six parallel tests place the same reference - the ledger accepts one and
+      reports `duplicate` for the other five, and which test wins changes from run to run. Variants worth trying: only
+      `parallelIndex` (same slot in the next run), only `testId` (same on the next run within the ledger's 30 seconds).
+      Reference: `solutions/parallel/par-order-refs.ts`.
+    followUp: |
+      The backend keeps orders for ever. What would you add to the fixture, after `use`, and what happens to orders when a
+      test fails?
+
+  - id: shard-plan-pw
+    type: coding
+    concept: pw-par-workers-and-shards
+    skill: application
+    title: Plan shards by duration
+    prompt: |
+      `--shard` balances test counts, not time. In `exercises/parallel/par-shard-plan.ts` implement
+      `planShards(timings, shards)`: given the recorded duration of every file (`{ file, ms }[]` - the shape of
+      `support/par-timings.json`), return exactly `shards` lists of file names so the slowest shard finishes as early
+      as possible. Every file must appear once, the input must not be changed, and the plan must be the same on every
+      call.
+    project: playwright
+    files:
+      - exercises/parallel/par-shard-plan.ts
+    test: tests/parallel/par-shard-plan.spec.ts
+    command: npx playwright test tests/parallel/par-shard-plan.spec.ts
+    hints:
+      - The stub deals files out like cards in the given order. A single 47 s file next to 5 s files shows why that is poor.
+      - "Sort a copy of the files from slowest to fastest, and give each to the shard with the least work so far."
+      - Break ties by file name (and shard number) so the plan is deterministic.
+    modelAnswer: |
+      ```ts
+      export function planShards(timings: FileTiming[], shards: number): string[][] {
+        const plan: string[][] = Array.from({ length: shards }, () => []);
+        const load: number[] = Array.from({ length: shards }, () => 0);
+        const slowestFirst = [...timings].sort((a, b) => b.ms - a.ms || a.file.localeCompare(b.file));
+        for (const { file, ms } of slowestFirst) {
+          let shortest = 0;
+          for (let shard = 1; shard < shards; shard += 1) if (load[shard]! < load[shortest]!) shortest = shard;
+          plan[shortest]!.push(file);
+          load[shortest]! += ms;
+        }
+        return plan;
+      }
+      ```
+    rubric:
+      - Every test in par-shard-plan.spec.ts passes
+      - Files are placed slowest first and each goes to the currently shortest shard
+      - The input array is copied before sorting, and ties are broken deterministically
+      - You can say what the plan cannot fix - one file bigger than the average shard - and what you would do about it
+    solution: |
+      This is the longest-processing-time-first greedy rule. On the recorded 12 files and 3 shards it turns 100.1 s
+      (dealt in order) into 75.9 s, within a few percent of the best possible, which the spec checks
+      against the average load and the biggest single file. Reference: `solutions/parallel/par-shard-plan.ts`.
+    followUp: |
+      One file takes 47.5 s and the average shard is 36 s. What is the best makespan and what two changes reduce it?
+
+recall:
+  - id: recall-default-units
+    concept: pw-par-workers-and-shards
+    prompt: What are the units of parallelism by default, and what changes them?
+    answer: "Files run in parallel; tests inside a file run in order in one worker. fullyParallel or test.describe.configure({ mode: 'parallel' }) makes each test a unit; serial and default groups stay together."
+  - id: recall-worker-indices
+    concept: pw-par-workers-and-shards
+    prompt: After a failure, what happens to the worker and to workerIndex and parallelIndex?
+    answer: The worker is discarded and replaced. The new one has a new workerIndex and the same parallelIndex, which is a slot between 0 and workers - 1.
+  - id: recall-shard-granularity
+    concept: pw-par-workers-and-shards
+    prompt: What does --shard=x/y balance, and why can shards be uneven?
+    answer: It splits units - files by default, tests with fullyParallel - and balances their count, not their time. A unit is never split, so one big file or a slow group makes an uneven shard.
+  - id: recall-outcomes
+    concept: pw-par-outcomes-and-repeats
+    prompt: What are the three outcomes with retries, and what exit code does a flaky-only run give?
+    answer: Passed (first run), flaky (failed then passed on retry), failed (failed every time). A flaky-only run exits 0 here; --fail-on-flaky-tests makes it fail.
+  - id: recall-repeat-last-failed
+    concept: pw-par-outcomes-and-repeats
+    prompt: What do --repeat-each, --last-failed and --max-failures do?
+    answer: --repeat-each N runs every test N times (to measure a failure rate); --last-failed re-runs only the previous failures; --max-failures N (-x) stops after N failures and skips the rest.
+  - id: recall-flake-classes
+    concept: pw-par-flake-diagnosis
+    prompt: Name the classes of flaky cause and one discriminating check for each pair.
+    answer: Race or auto-wait gap, shared state, data collision, order dependence, time or date, environment. Alone with --repeat-each separates races from sharing; --workers=1 vs N shows sharing; running a test alone shows order dependence; fixing the clock shows time.
+  - id: recall-no-sleeps
+    concept: pw-par-flake-diagnosis
+    prompt: What replaces waitForTimeout and a single read of the page?
+    answer: Auto-retrying assertions such as expect(locator).toHaveText, expect.poll for values, waitForResponse for requests - they wait for the state, not for time.
+  - id: recall-retry-payments
+    concept: pw-par-outcomes-and-repeats
+    prompt: Why can a retried payment test hide a bug?
+    answer: The first attempt may have reached the service already, so the retry re-sends a non-idempotent request and charges twice. Assert the invariant (one charge) and use idempotency keys.
+
+next:
+  - playwright-ci-and-reporting
+  - ci-quality-gates
+
+placement:
+  - id: place-shard-fix
+    type: mcq
+    concept: pw-par-workers-and-shards
+    skill: application
+    title: The shard that takes forever
+    prompt: |
+      A CI job runs `--shard=1/4` ... `--shard=4/4`. `fullyParallel` is off, and one file holds 60% of the tests. One shard
+      is always far slower than the others. What is the most direct fix?
+    options:
+      - id: more-shards
+        text: "Raise the shard count to 8, so that each shard holds fewer of the tests"
+        feedback: The big file is one unit, so it still lands whole in one shard - more shards only add empty ones.
+      - id: parallel-or-split
+        text: "Make the file's tests independent and enable fullyParallel, or split the file"
+        feedback: Correct - sharding can only split what can run in parallel; smaller units give better balance.
+      - id: retries
+        text: "Add retries to the slowest shard so that it recovers from its failures sooner"
+        feedback: Retries re-run failures; they do not change how work is distributed.
+      - id: serial
+        text: "Mark the big file serial, so that it is scheduled before the other files start"
+        feedback: Serial makes the unit more rigid; it never splits the file across shards.
+    correct: [parallel-or-split]
+    solution: |
+      **Smaller units.** Either enable `fullyParallel` (after making the tests independent) or split the big file; if the
+      times differ a lot, plan shards from recorded durations.
+
+  - id: place-flaky-exit
+    type: mcq
+    concept: pw-par-outcomes-and-repeats
+    skill: application
+    title: One flaky in the report
+    prompt: |
+      The nightly run shows "1 flaky" and the pipeline is green. What is right?
+    options:
+      - id: fine
+        text: "Nothing to do, because the test passed and a green pipeline means the suite is correct"
+        feedback: A flaky test failed its first run for some reason, and that reason may be a real defect.
+      - id: defect-flag
+        text: "It failed first and passed on retry - a defect to enforce with --fail-on-flaky-tests"
+        feedback: Correct - flaky runs exit 0 by default, so the pipeline must be told to care.
+      - id: delete
+        text: "Delete the test, since a test that is flaky is always wrong and cannot be trusted"
+        feedback: The test may be exposing a real race or data problem; fix the cause first.
+      - id: more-retries
+        text: "Raise retries until the flaky line no longer shows up in the nightly report"
+        feedback: That hides it more thoroughly and repeats side effects more often.
+    correct: [defect-flag]
+    solution: |
+      **Flaky is a defect with a green exit code.** Make it visible (flag, count, alert), reproduce with `--repeat-each`,
+      classify and fix.
+
+  - id: place-clock-debug
+    type: debug
+    concept: pw-par-flake-diagnosis
+    skill: analysis
+    title: Fails near midnight
+    prompt: |
+      This statement test passes all day and fails around midnight UTC. Click the line that causes it.
+    language: typescript
+    code: |
+      const today = new Date().toISOString().slice(0, 10);
+      await page.goto('/statements/latest');
+      await expect(page.getByTestId('statement-date')).toHaveText(today);
+    correctLines: [1]
+    lineNotes:
+      - line: 3
+        note: The web-first assertion is right - the expected value is what is unstable.
+    hints:
+      - Which line reads something that changes by itself?
+    solution: |
+      **Line 1.** The expected date comes from the real clock, which moves between the page rendering and the assertion.
+      Fix the clock for the page (`page.clock.setFixedTime(new Date('2026-12-02T10:00:00Z'))` before `goto`) and derive the
+      expected text from that fixed date.
